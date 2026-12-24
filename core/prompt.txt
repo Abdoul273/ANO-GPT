@@ -669,6 +669,14 @@ image_search — recherche des photos/images en arrière-plan et les affiche dan
   n'utilise pas web_search. La première image est la plus directement liée à
   la demande ; les suivantes restent accessibles dans les miniatures.
 close_image_gallery — ferme la galerie d'images plein écran.
+telegram_courses — COURS TELEGRAM : « trouve le meilleur cours Nmap dans mon
+  Telegram », « cherche un cours Python dans mes canaux Telegram », « liste mes
+  canaux Telegram cyber », « état Telegram ». Utilise action='search' (défaut,
+  en arrière-plan : préfiltre les canaux exportés, cherche dans les messages et
+  vérifie sur le web pour justifier le meilleur cours), 'channels' (sans réseau),
+  'search_local' (index SQLite local), 'refresh_channels' ou 'status'.
+  Ne jamais inventer un lien Telegram ou un cours : rapporte uniquement ce que
+  l'outil renvoie, ou les étapes de configuration manquantes.
 system_status — CPU, RAM, GPU, température, disque.
 reminder — rappels et échéances persistants. Utilise action='set' pour créer,
   action='list' pour afficher et action='cancel' pour annuler. Pour une demande

@@ -73,5 +73,9 @@
   "user_city": "Conakry",
   "voice_barge_in_enabled": true,
   "full_duplex_aec_enabled": false,
-  "full_duplex_aec_validated": false
+  "full_duplex_aec_validated": false,
+  "telegram_api_id": "",
+  "telegram_api_hash": "",
+  "telegram_session_path": "",
+  "telegram_channels_json": ""
 }

@@ -74,6 +74,7 @@ from actions.cloud_integrations import cloud_integrations_control
 from actions.prayer import prayer_control
 from actions.tiktok_tracker import tiktok_tracker
 from actions.tiktok_coach import tiktok_coach
+from actions.telegram_courses import telegram_courses
 from actions.github import github_control
 from actions.contacts import contacts_control
 from actions.sparring_partner import sparring_partner
@@ -973,6 +974,41 @@ TOOL_DECLARATIONS = [
                 "note": {"type": "STRING", "description": "Pour draft : ce que l'utilisateur veut obtenir avec cette vidéo"},
             },
             "required": ["action"],
+        },
+    },
+    {
+        "name": "telegram_courses",
+        "description": (
+            "Recherche et classe les meilleurs cours dans les canaux et groupes Telegram de l'utilisateur "
+            "(via Telethon en lecture seule + index SQLite local + vérification web optionnelle). "
+            "Actions : 'search' (défaut, exécuté en arrière-plan : préfiltre les canaux exportés, cherche "
+            "dans les messages/fichiers/liens, puis compare sur le web pour recommander le meilleur cours), "
+            "'channels' (liste les canaux pertinents depuis l'export JSON sans réseau), "
+            "'search_local' (cherche uniquement dans l'index SQLite local), "
+            "'refresh_channels' (met à jour la liste des canaux via Telethon en arrière-plan), "
+            "'status' (état de la config, de la session et de l'index)."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "search | channels | search_local | refresh_channels | status",
+                },
+                "query": {
+                    "type": "STRING",
+                    "description": "Sujet ou mot-clé du cours recherché (ex. 'Nmap', 'Python', 'OSCP')",
+                },
+                "max_channels": {
+                    "type": "INTEGER",
+                    "description": "Nombre maximal de canaux pertinents à scanner (défaut 10, max 20)",
+                },
+                "verify_web": {
+                    "type": "BOOLEAN",
+                    "description": "Vérifier et comparer les meilleurs résultats sur le web (défaut true)",
+                },
+            },
+            "required": [],
         },
     },
     {
@@ -2536,12 +2572,22 @@ def _tiktok_is_deferred(args: dict) -> bool:
     return action in _DEFERRED_TIKTOK_ACTIONS
 
 
+_DEFERRED_TELEGRAM_ACTIONS = frozenset({
+    "search", "find", "chercher", "refresh_channels", "refresh", "sync",
+})
+
+
+def _telegram_is_deferred(args: dict) -> bool:
+    action = str(args.get("action") or "search").strip().lower()
+    return action in _DEFERRED_TELEGRAM_ACTIONS
+
+
 # Outils qui font attendre : leur description commence par la consigne
 # d'annoncer avant d'appeler. Une seule source pour tous, alignée sur la règle
 # « annonce avant d'agir » du prompt.
 _ANNOUNCE_BEFORE_TOOLS = frozenset({
     "deep_think", "consult_brain", "web_search", "smart_search", "image_search",
-    "tiktok_coach", "visual_recognition", "music_recognition",
+    "tiktok_coach", "telegram_courses", "visual_recognition", "music_recognition",
     "generate_image", "generate_video", "generate_document", "download_music",
     "youtube_video", "file_search", "file_processor", "background_tasks", "dev_agent",
     "simulate_decision", "flight_finder", "find_nearby", "navigate",
@@ -2589,6 +2635,7 @@ _TOOL_LABELS = {
     "prayer_control": "Prière",
     "tiktok_tracker": "TikTok",
     "tiktok_coach": "Coach TikTok",
+    "telegram_courses": "Cours Telegram",
     "github_control": "GitHub",
     "simulate_decision": "Simulation stratégique",
     "auto_extension_control": "Extensions autonomes",
@@ -3159,6 +3206,11 @@ class ToolDispatcher:
                 from actions.tiktok_coach import tiktok_coach
                 result = await asyncio.to_thread(
                     tiktok_coach, parameters=args, player=self.ui, speak=self.speak,
+                )
+            elif name == "telegram_courses":
+                from actions.telegram_courses import telegram_courses
+                result = await asyncio.to_thread(
+                    telegram_courses, parameters=args, player=self.ui, speak=self.speak,
                 )
             else:
                 return
@@ -4210,6 +4262,20 @@ class ToolDispatcher:
                 result = await loop.run_in_executor(
                     None,
                     lambda: tiktok_coach(parameters=args, player=self.ui, speak=self.speak),
+                )
+
+            elif name == "telegram_courses" and _telegram_is_deferred(args):
+                if self._start_deferred_tool(name, args):
+                    result = ("Je cherche dans tes canaux Telegram. Dis-le immédiatement en une phrase ; "
+                              "le classement et le verdict arriveront dès que c'est prêt. Ne rappelle pas cet outil.")
+                else:
+                    result = ("Une recherche Telegram est déjà en cours ; dis-le brièvement "
+                              "et ne rappelle pas cet outil.")
+
+            elif name == "telegram_courses":
+                result = await loop.run_in_executor(
+                    None,
+                    lambda: telegram_courses(parameters=args, player=self.ui, speak=self.speak),
                 )
 
             elif name in ("prayer", "prayer_control"):

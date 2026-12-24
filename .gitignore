@@ -87,3 +87,6 @@ docs/archive/*.bak.old
 # Une copie des clés reste une clé.
 config/api_keys.json.backup*
 config/prayer_state.json
+# Sessions Telethon : accès complet au compte Telegram.
+*.session
+*.session-journal

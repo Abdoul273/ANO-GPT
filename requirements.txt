@@ -52,6 +52,9 @@ edge-tts
 # Serveur MCP : expose ANO-GPT aux agents (Antigravity, Claude Code, Codex)
 mcp
 
+# Recherche de cours dans les canaux/groupes Telegram (actions/telegram_courses.py)
+telethon
+
 # RAG personnel haute précision : base vectorielle sqlite-vec, surveillance watchdog, découpage Tree-sitter
 sqlite-vec
 watchdog

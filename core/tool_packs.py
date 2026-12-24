@@ -189,6 +189,15 @@ PACKS: Mapping[str, ToolPack] = {
             r"\b(mode proactif|sois proactif)\b",
         ),
     ),
+    "telegram": ToolPack(
+        label="cours Telegram",
+        tools=frozenset({"telegram_courses"}),
+        triggers=_triggers(
+            r"\b(telegram|tg)\b",
+            r"\b(mes canaux|canal telegram|groupes? telegram)\b",
+            r"\b(meilleur cours|cherch\w* (?:un )?cours|trouv\w* (?:un )?cours)\b.{0,30}\b(telegram|canaux|groupes)\b",
+        ),
+    ),
 }
 
 

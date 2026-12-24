@@ -364,6 +364,7 @@ class ThoughtNoiseFilter:
         "download_music": ("Téléchargement du morceau...", "Un instant, je récupère le morceau..."),
         "tiktok_tracker": ("Lecture du profil TikTok...", "Je regarde ton TikTok..."),
         "tiktok_coach": ("Analyse TikTok en cours...", "Je regarde ça de près..."),
+        "telegram_courses": ("Recherche dans tes canaux Telegram...", "Je fouille tes canaux Telegram..."),
         "agent_brain": ("Réflexion approfondie en cours...", "Un instant, je réfléchis à votre demande..."),
         "second_brain": ("Consultation de la mémoire persistante...", "Je consulte mes souvenirs enregistrés..."),
         "memory_search": ("Recherche dans la mémoire...", "Je cherche dans vos notes..."),
@@ -579,7 +580,7 @@ class ThoughtStreamer:
             "smart_search", "image_search", "youtube_video", "file_search",
             "screen_analysis", "analyze_screen", "analyze_image",
             "download_music", "visual_recognition", "music_recognition",
-            "tiktok_coach", "screen_process", "generate_video", "generate_image",
+            "tiktok_coach", "telegram_courses", "screen_process", "generate_video", "generate_image",
         }
         if tool_name not in long_operations:
             return

@@ -89,6 +89,8 @@ _POLICIES: dict[str, ActionPolicy] = {
     "tiktok_tracker": ActionPolicy(timeout_s=60.0),
     # Le bilan interroge Gemini en texte ; le visionnage, lui, part en fond.
     "tiktok_coach": ActionPolicy(timeout_s=75.0),
+    # Recherche Telethon + vérification web : part en différé, mais le plafond couvre le worker.
+    "telegram_courses": ActionPolicy(timeout_s=75.0, max_concurrency=1),
     "file_controller": ActionPolicy(timeout_s=75.0),
     "browser_control": ActionPolicy(timeout_s=60.0),
     "screen_process": ActionPolicy(timeout_s=35.0),
