@@ -53,6 +53,8 @@ except ImportError:
     _HAS_TRACKER = False
     logger.warning("launch_tracker introuvable : ciblage « celle que tu viens d'ouvrir » désactivé.")
 
+from core.working_context import is_close_pronoun_request as _is_close_pronoun_request
+
 _PENDING_KEY = "close_app_pending_candidates"
 
 
@@ -102,6 +104,8 @@ def _detect_scope(*texts: str) -> Optional[str]:
         return "last"
     if _RE_ACTIVE.search(blob):
         return "active"
+    if any(_is_close_pronoun_request(t) for t in texts if t):
+        return "last"
     return None
 
 
@@ -981,9 +985,23 @@ def close_app(parameters: dict = None, response=None, player=None, session_memor
 
     # ── 2. Portée demandée : dernière, active, ou toutes ? ───────────────
     scope = params.get("target") or _detect_scope(app_name, description)
+    wc = _sm_get(session_memory, "working_context")
 
     if scope == "last" and _SYSTEM == "Linux":
-        hint = _strip_deixis(app_name) or _strip_deixis(description)
+        if (
+            (app_name and _is_close_pronoun_request(app_name))
+            or (not app_name and description and _is_close_pronoun_request(description))
+        ):
+            hint = ""
+        else:
+            hint = _strip_deixis(app_name) or _strip_deixis(description)
+            if hint and re.fullmatch(
+                r"(?:ferme|fermer|quitte|quitter|coupe|couper|enl[èe]ve|enlever|"
+                r"arr[êe]te|arr[êe]ter|cl[ôo]ture)",
+                hint,
+                re.IGNORECASE,
+            ):
+                hint = ""
         entry = None
         if _HAS_TRACKER:
             try:
@@ -996,9 +1014,16 @@ def close_app(parameters: dict = None, response=None, player=None, session_memor
                    "initialTitle": entry.get("initialTitle", "")}
             if _close_single_window(win, force=force):
                 name = entry.get("app") or entry.get("class") or "la fenêtre"
+                if wc is not None and hasattr(wc, "record_app_closed"):
+                    wc.record_app_closed(name)
                 return f"{name} que je venais d'ouvrir est fermé — les autres instances sont intactes."
             return f"Impossible de fermer la fenêtre {entry.get('app', '')} ciblée."
-        # Repli sans journal : dernière fenêtre correspondante visible.
+        # Repli sur la mémoire de travail contextuelle (« ouvre Chrome » → « ferme-le »)
+        if not hint and wc is not None and hasattr(wc, "resolve_close_target"):
+            resolved = wc.resolve_close_target()
+            if resolved:
+                hint = resolved
+        # Repli sans journal : dernière fenêtre correspondante visible (hors ANO-GPT).
         cand: List[dict] = []
         if hint:
             _, hint_tokens = _resolve_app_name(hint)
@@ -1006,11 +1031,14 @@ def close_app(parameters: dict = None, response=None, player=None, session_memor
             if not cand and ws_num is not None:
                 cand = _find_windows_for(hint_tokens)
         else:
-            cand = _hypr_clients()
+            cand = [w for w in _hypr_clients() if str(w.get("pid")) != str(os.getpid())]
         if cand:
             win = cand[-1]
             if _close_single_window(win, force=force):
-                return f"{_label(win)} fermé — c'était la dernière ouverte."
+                closed_label = _label(win)
+                if wc is not None and hasattr(wc, "record_app_closed"):
+                    wc.record_app_closed(hint or win.get("class") or closed_label)
+                return f"{closed_label} fermé — c'était la dernière ouverte."
         if hint:
             app_name = hint
             logger.info("Journal de lancement vide pour '%s' — résolution normale.", hint)
@@ -1026,12 +1054,31 @@ def close_app(parameters: dict = None, response=None, player=None, session_memor
             win = _active_hypr_window()
         # La fenêtre « active » peut être celle de l'assistant lui-même
         # (l'utilisateur vient de lui parler) : ne jamais la fermer par
-        # accident, on retombe alors sur le ciblage par nom d'app.
+        # accident — on se rabat sur la dernière app ouverte en contexte.
         if win and str(win.get("pid")) == str(os.getpid()):
             win = None
+        if not win and not app_name:
+            if _HAS_TRACKER:
+                try:
+                    entry = _tracker.last_launched()
+                    if entry:
+                        win = {
+                            "address": entry["address"],
+                            "class": entry.get("class", ""),
+                            "title": entry.get("title", ""),
+                            "initialTitle": entry.get("initialTitle", ""),
+                        }
+                except Exception:
+                    pass
+            if not win and wc is not None and hasattr(wc, "resolve_close_target"):
+                resolved = wc.resolve_close_target()
+                if resolved:
+                    app_name = resolved
         if win:
             label = _label(win)
             if _close_single_window(win, force=force):
+                if wc is not None and hasattr(wc, "record_app_closed"):
+                    wc.record_app_closed(win.get("class") or label)
                 return f"{label} fermé."
             return f"Impossible de fermer {label}."
         if not app_name:

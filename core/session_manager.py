@@ -30,6 +30,11 @@ from core.audio_engine import (
     PcmSilenceCompactor,
     _MainAttr,
 )
+from core.ai_stt_corrector import (
+    is_noise_only_transcript,
+    merge_transcript_fragments,
+    normalize_live_transcript,
+)
 from core.event_bus import ModelSpeechDeltaEvent
 from core.live_model_policy import (
     DEFAULT_FALLBACK_MODEL,
@@ -1184,11 +1189,24 @@ class SessionManager:
             parts.append(mem_str)
         if recall_str:
             parts.append(recall_str)
+        wc = getattr(self, "_working_context", None)
+        if wc is None:
+            sm = getattr(self, "_tool_session_memory", None)
+            if isinstance(sm, dict):
+                wc = sm.get("working_context")
+        wc_block = wc.format_for_prompt() if wc is not None and hasattr(wc, "format_for_prompt") else ""
+        if wc_block:
+            parts.append(
+                wc_block
+                + "\nUtilise cet état de travail pour résoudre « le / la / ça / "
+                  "rouvre-le / ferme-le / mets autre chose » sans demander de répéter "
+                  "ce qui vient d'être ouvert ou lancé.\n"
+            )
         # Une reconnexion sans poignée ouvre une conversation vierge côté Live.
         # Les tours locaux doivent être connus dès le premier « oui » ou « fais-le »,
         # même si aucune question n'était en attente au moment de la coupure.
         if self._conn.resume_handle() is None:
-            recent = list(getattr(self, "_recent_live_turns", ())[-4:])
+            recent = list(getattr(self, "_recent_live_turns", ())[-10:])
             if recent:
                 lines = []
                 for user_text, assistant_text in recent:
@@ -1199,9 +1217,9 @@ class SessionManager:
                 parts.append(
                     "[DERNIERS ÉCHANGES AVANT RECONNEXION]\n"
                     + "\n".join(lines)
-                    + "\nContinue cet échange. Une réponse courte comme « oui » "
-                    "accepte la dernière proposition de l'assistant. "
-                    "N'annonce une action qu'après l'avoir effectuée avec l'outil."
+                    + "\nContinue cet échange. Une réponse courte comme « oui », "
+                    "« ferme-le » ou « mets autre chose » prolonge directement le fil "
+                    "ci-dessus. N'annonce une action qu'après l'avoir effectuée avec l'outil."
                 )
 
         # Injection de la posture vocale et du contexte prosodique
@@ -1290,12 +1308,20 @@ class SessionManager:
             # ambigu d'être décodé arbitrairement en turc, thaï, anglais, etc.
             temperature=target_temp,
             output_audio_transcription=build_output_transcription_config(self._conversation_language),
-            # Les noms propres sont les mots que le STT déforme le plus. Les
-            # fournir comme adaptation acoustique améliore leur décodage sans
-            # demander au modèle de réécrire ce que l'utilisateur a dit.
+            # Les noms propres et les entités récentes du contexte de travail
+            # sont les mots que le STT déforme le plus. Les fournir comme
+            # adaptation acoustique améliore leur décodage sans réécrire la phrase.
             input_audio_transcription=build_input_transcription_config(
                 _user_lang,
-                extra_phrases=(self._asst_name, _user_name),
+                extra_phrases=(
+                    self._asst_name,
+                    _user_name,
+                    *(
+                        wc.vocabulary_hints()
+                        if wc is not None and hasattr(wc, "vocabulary_hints")
+                        else ()
+                    ),
+                ),
             ),
             system_instruction="\n".join(parts),
             tools=live_tools,
@@ -1441,6 +1467,33 @@ class SessionManager:
         tool_dispatch_tasks: set[asyncio.Task] = set()
         phantom_interrupts = 0
         awaiting_interrupt_transcript = False
+        pending_toolkit_phrase = ""
+
+        def _attach_live_context_to_tool_responses(responses: list) -> None:
+            """Livre le delta de contexte vocal (fenêtre, musique, working_context)
+            au modèle via la réponse d'outil, car Live 3.1 rejette client_content."""
+            if not responses:
+                return
+            deferred_ctx = str(getattr(self, "_deferred_context", "") or "").strip()
+            wc_obj = getattr(self, "_working_context", None)
+            if wc_obj is None:
+                sm_obj = getattr(self, "_tool_session_memory", None)
+                if isinstance(sm_obj, dict):
+                    wc_obj = sm_obj.get("working_context")
+            wc_delta = (
+                wc_obj.consume_delta_note()
+                if wc_obj is not None and hasattr(wc_obj, "consume_delta_note")
+                else ""
+            )
+            ctx_parts = [p for p in (deferred_ctx, wc_delta) if p]
+            if not ctx_parts:
+                return
+            last_resp = responses[-1]
+            payload = getattr(last_resp, "response", None)
+            if isinstance(payload, dict):
+                payload["_contexte_actif"] = " | ".join(ctx_parts)[:500]
+                if deferred_ctx:
+                    self._deferred_context = ""
 
         async def _run_tool_call_turn(calls_list, active_session, skip_announce: bool = False) -> None:
             if skip_announce:
@@ -1478,6 +1531,7 @@ class SessionManager:
             ]
             if not remaining or getattr(self, "session", None) is not active_session:
                 return
+            _attach_live_context_to_tool_responses(remaining)
             if not self._interrupted and not getattr(self, "_noise_turn", False):
                 await active_session.send_tool_response(function_responses=remaining)
                 self._awaiting_server_since = time.monotonic()
@@ -1488,7 +1542,7 @@ class SessionManager:
         def _archive_user_turn() -> None:
             nonlocal active_turn_user_in, _user_started
             if in_buf:
-                merged_prev = " ".join(in_buf).strip()
+                merged_prev = normalize_live_transcript(merge_transcript_fragments(in_buf))
                 if merged_prev:
                     active_turn_user_in = merged_prev
                     try:
@@ -1499,6 +1553,35 @@ class SessionManager:
             if _user_started:
                 self.ui.write_log("[INLINE_END]")
                 _user_started = False
+
+        def _flush_pending_toolkit_if_needed() -> bool:
+            """Déclenche l'élargissement de paquets sur la phrase COMPLÈTE.
+
+            Déclencher dès le premier fragment partiel coupait la connexion
+            avant que la fin de la phrase arrive (« Mets YouTube [et cherche…] »).
+            Attendre la réaction du modèle ou turn_complete garantit que toute
+            la phrase est capturée avant la reconnexion.
+            """
+            nonlocal pending_toolkit_phrase
+            if not pending_toolkit_phrase:
+                return False
+            phrase = (
+                normalize_live_transcript(merge_transcript_fragments(in_buf))
+                or active_turn_user_in
+                or pending_toolkit_phrase
+            )
+            pending_toolkit_phrase = ""
+            if not phrase:
+                return False
+            self._live_user_text = phrase
+            if self._extend_toolkit(phrase):
+                in_buf.clear()
+                try:
+                    self.ui.set_user_transcript(phrase, final=True)
+                except Exception:
+                    pass
+                return True
+            return False
 
         try:
             while True:
@@ -1562,6 +1645,9 @@ class SessionManager:
 
                     audio_data = _live_audio_data(response)
                     if audio_data:
+                        if _flush_pending_toolkit_if_needed():
+                            self._interrupted = True
+                            continue
                         self._awaiting_server_since = 0.0
                         # Dès que Gemini commence à répondre, la demande qui a
                         # déclenché ce tour n'est plus « sans réponse ».
@@ -1654,6 +1740,7 @@ class SessionManager:
                         #   mot-clé local interrompent ; un interrupted serveur
                         #   isolé est ignoré.
                         if getattr(sc, "interrupted", False):
+                            pending_toolkit_phrase = ""
                             tstat["events"].append("server_interrupted")
                             self._end_discarded_turn()
                             if getattr(self, "_full_duplex_active", False):
@@ -1700,6 +1787,9 @@ class SessionManager:
                                 print("[STT] activité serveur ignorée — mot-clé d'arrêt requis")
 
                         if (not self.discard_model_audio()) and sc.output_transcription and sc.output_transcription.text:
+                            if _flush_pending_toolkit_if_needed():
+                                self._interrupted = True
+                                continue
                             self._awaiting_server_since = time.monotonic()
                             self.thought_streamer.on_speaking_start()
                             # Transcription sans PCM = demande bien prise en charge.
@@ -1745,11 +1835,17 @@ class SessionManager:
                                 captions = getattr(self, "_live_captions", None)
                                 if captions is not None:
                                     captions.live_transcript_seen()
-                                # Même accumulation simple que Mark-LII : la
-                                # transcription fournie par Live est la seule
-                                # source de vérité du tour.
+                                # Fusion propre des fragments BPE/subwords +
+                                # normalisation phonétique sûre (noms propres).
                                 in_buf.append(txt)
-                                merged = " ".join(in_buf).strip()
+                                merged = normalize_live_transcript(merge_transcript_fragments(in_buf))
+                                noise_reason = is_noise_only_transcript(merged)
+                                if noise_reason:
+                                    self._noise_turn = True
+                                    self._live_user_text = ""
+                                    continue
+                                if getattr(self, "_noise_turn", False) and not getattr(self, "_foreign_noise_turn", False):
+                                    self._noise_turn = False
                                 # Paroles d'une musique en fond, transcrites
                                 # comme une demande : ce tour ne doit ni ouvrir
                                 # d'outils, ni agir, ni être renvoyé après une
@@ -1803,13 +1899,16 @@ class SessionManager:
                                         self.close_all_cameras
                                     )
                                     self.ui.write_log(f"SYS : {camera_close_feedback}")
-                                # Avant que le modèle ne réponde : si la phrase
-                                # touche un domaine fermé, la session repart
-                                # aussitôt avec les outils qu'il faut.
-                                if self._extend_toolkit(merged):
-                                    in_buf = []
-                                    self.ui.set_user_transcript(merged, final=True)
-                                    continue
+                                # Ne pas couper la session sur un fragment encore
+                                # incomplet : si un paquet d'outils manque, on
+                                # attend la fin de la phrase (dès la première
+                                # réaction du modèle ou turn_complete) pour
+                                # reconnecter avec la demande entière.
+                                wanted_packs = tool_packs.resolve(merged)
+                                if is_vision_deactivation_phrase(merged):
+                                    wanted_packs -= {"camera"}
+                                if wanted_packs - getattr(self, "_active_tool_packs", frozenset()):
+                                    pending_toolkit_phrase = merged
                                 # La veille est une commande locale : elle est
                                 # marquée pendant la transcription, puis le
                                 # gestionnaire coupe réellement le micro dès
@@ -1906,8 +2005,16 @@ class SessionManager:
                                 out_buf = []
                                 continue
 
-                            full_in = " ".join(in_buf).strip() or active_turn_user_in
+                            full_in = (
+                                normalize_live_transcript(merge_transcript_fragments(in_buf))
+                                or active_turn_user_in
+                            )
                             active_turn_user_in = ""
+                            if pending_toolkit_phrase:
+                                if _flush_pending_toolkit_if_needed():
+                                    in_buf = []
+                                    out_buf = []
+                                    continue
                             if full_in:
                                 # Tour terminé : la phrase se fige, ce qui montre
                                 # qu'elle a bien été prise en compte en entier.
@@ -1962,7 +2069,7 @@ class SessionManager:
                             self._noise_turn = False
                             self._foreign_noise_turn = False
 
-                            full_out = " ".join(out_buf).strip()
+                            full_out = merge_transcript_fragments(out_buf)
                             if camera_close_feedback and not full_out:
                                 # Le premier tour peut être muet après un appel
                                 # d'outil : redemander l'accusé vocal une seule fois.
@@ -2022,6 +2129,8 @@ class SessionManager:
                     if response.tool_call:
                         calls = list(getattr(response.tool_call, "function_calls", []) or ())
                         if not calls:
+                            continue
+                        if _flush_pending_toolkit_if_needed():
                             continue
                         skip_announce = bool(
                             self._interrupted or getattr(self, "_noise_turn", False)
@@ -2085,21 +2194,36 @@ class SessionManager:
             "une demi-phrase si la coupure a duré.]\n"
             if self._conn.should_apologize() else ""
         )
-        recent_turns = list(getattr(self, "_recent_live_turns", ())[-4:])
+        recent_turns = list(getattr(self, "_recent_live_turns", ())[-10:])
+        wc_obj = getattr(self, "_working_context", None)
+        if wc_obj is None:
+            sm_obj = getattr(self, "_tool_session_memory", None)
+            if isinstance(sm_obj, dict):
+                wc_obj = sm_obj.get("working_context")
+        wc_block = (
+            wc_obj.format_for_prompt()
+            if wc_obj is not None and hasattr(wc_obj, "format_for_prompt")
+            else ""
+        )
         local_context = ""
-        if getattr(self, "_toolkit_context_on_reconnect", False) and recent_turns:
+        if (getattr(self, "_toolkit_context_on_reconnect", False) or wc_block) and (recent_turns or wc_block):
             lines = []
             for user_text, assistant_text in recent_turns:
                 if user_text:
                     lines.append(f"Utilisateur : {user_text[:500]}")
                 if assistant_text:
                     lines.append(f"ANO-GPT : {assistant_text[:500]}")
+            ctx_chunks = []
+            if wc_block:
+                ctx_chunks.append(wc_block)
             if lines:
-                local_context = (
+                ctx_chunks.append(
                     "[Contexte local juste avant la reconnexion. Continue cette "
                     "conversation naturellement, sans le répéter.]\n"
-                    + "\n".join(lines) + "\n\n"
+                    + "\n".join(lines)
                 )
+            if ctx_chunks:
+                local_context = "\n\n".join(ctx_chunks) + "\n\n"
         # Après une reconnexion pour élargir les outils, le modèle a tendance
         # à « confirmer » la demande reprise sans appeler l'outil (« je te
         # lance Chrome, c'est parti » — et rien ne s'ouvre).

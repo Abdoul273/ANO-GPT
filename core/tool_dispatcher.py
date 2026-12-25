@@ -3042,6 +3042,17 @@ class ToolDispatcher:
                 payload = getattr(resp, "response", None)
                 if isinstance(payload, dict):
                     resp.response = strip_emoji_deep(payload)
+                wc = getattr(self, "_working_context", None)
+                if wc is None:
+                    sm = getattr(self, "_tool_session_memory", None)
+                    if isinstance(sm, dict):
+                        wc = sm.get("working_context")
+                if wc is not None and hasattr(wc, "record_tool_action"):
+                    wc.record_tool_action(
+                        str(getattr(fc, "name", "") or ""),
+                        getattr(fc, "args", None),
+                        getattr(resp, "response", None),
+                    )
             except Exception:
                 logging.getLogger(__name__).warning("Échec auxiliaire dans run_clean")
             return resp

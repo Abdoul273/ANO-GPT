@@ -49,6 +49,19 @@ PHONETIC_REPLACEMENTS: List[tuple[re.Pattern, str]] = [
     (re.compile(r"\b(hyperland|hyper\s*land|hipreland)\b", re.IGNORECASE), "Hyprland"),
     (re.compile(r"\b(guemini|jemini|g[eé]mini)\b", re.IGNORECASE), "Gemini"),
     (re.compile(r"\b(ouatsap|watsap|whatsap)\b", re.IGNORECASE), "WhatsApp"),
+    (re.compile(r"\b(kity|kitti|quiti)\b", re.IGNORECASE), "Kitty"),
+    (re.compile(r"\b(notilus|nautiluse)\b", re.IGNORECASE), "Nautilus"),
+    (re.compile(r"\b(anti[\s-]?gravit[eé])\b", re.IGNORECASE), "Antigravity"),
+    (re.compile(r"\b(t[eé]l[eé]gramme?)\b", re.IGNORECASE), "Telegram"),
+    (re.compile(r"\b(c[eé]lestia|selestia|caelestia)\b", re.IGNORECASE), "Caelestia"),
+    (re.compile(r"\b(tik\s*tok|tictoc)\b", re.IGNORECASE), "TikTok"),
+    (re.compile(r"\b(instagrame)\b", re.IGNORECASE), "Instagram"),
+    (re.compile(r"\b(bloutousse?|bloutouth|blutooth)\b", re.IGNORECASE), "Bluetooth"),
+    (re.compile(r"\b(ouifi|wi\s+fi)\b", re.IGNORECASE), "Wi-Fi"),
+    (re.compile(r"\b(o\s+lama|olama)\b", re.IGNORECASE), "Ollama"),
+    (re.compile(r"\b(scrcp|es\s*c[eé]\s*er\s*c[eé]\s*p[eé]\s*i)\b", re.IGNORECASE), "scrcpy"),
+    (re.compile(r"\b(floteur|fluter)\b", re.IGNORECASE), "Flutter"),
+    (re.compile(r"\b(packman|pakman)\b", re.IGNORECASE), "pacman"),
 
     # Extensions et commandes dictées à voix haute
     (re.compile(r"\b(point\s*py|dot\s*py)\b", re.IGNORECASE), ".py"),
@@ -187,6 +200,113 @@ _DIGIT_WORDS = frozenset({
     "zero", "un", "deux", "trois", "quatre", "cinq", "six", "sept",
     "huit", "neuf", "dix",
 })
+
+
+_STT_ARTIFACT_TAG_RE = re.compile(
+    r"(?:<\s*(?:noise|music|laughter|inaudible|silence|crosstalk|applause|cough|sigh)\s*>"
+    r"|\[\s*(?:noise|music|musique|bruit|inaudible|silence|applaudissements?|rires?|toux|soupir)\s*\]"
+    r"|\(\s*(?:musique|bruit|inaudible|silence|applaudissements?|rires?)\s*\))",
+    re.IGNORECASE,
+)
+
+
+def merge_transcript_fragments(fragments: List[str]) -> str:
+    """Fusionne proprement les fragments incrémentaux envoyés par Gemini Live.
+
+    Gère trois formats réels rencontrés sur le flux Live :
+    1. Morceaux subwords/BPE qui portent déjà leurs espaces de tête/fin
+       (ex. ``["Ouv", "re", " Chrome"]`` → ``"Ouvre Chrome"`` sans couper les mots).
+    2. Révisions cumulatives (ex. ``["Ouvre", "Ouvre Chrome"]`` → ``"Ouvre Chrome"``).
+    3. Segments séparés sans espace de bord (ex. ``["Ouvre", "Chrome"]`` → ``"Ouvre Chrome"``).
+    """
+    raw_items = [str(item) for item in (fragments or ()) if str(item or "")]
+    if not raw_items:
+        return ""
+
+    # Détecte si le flux transporte explicitement ses espaces de frontière (mode BPE).
+    carries_boundary_spaces = any(
+        item[0].isspace() or item[-1].isspace() for item in raw_items
+    )
+
+    acc = ""
+    for raw in raw_items:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if not acc:
+            acc = raw.lstrip() if carries_boundary_spaces else stripped
+            continue
+
+        acc_fold = _fold(acc)
+        raw_fold = _fold(stripped)
+        # Révision cumulative : le nouveau fragment englobe tout ce qui précède.
+        if acc_fold and raw_fold and raw_fold.startswith(acc_fold) and len(raw_fold) >= len(acc_fold):
+            acc = raw.lstrip() if carries_boundary_spaces else stripped
+            continue
+        # Doublon exact d'un fragment déjà présent en fin de chaîne.
+        if acc_fold and raw_fold and acc_fold.endswith(raw_fold) and len(raw_fold.split()) >= 2:
+            continue
+
+        if carries_boundary_spaces:
+            if (
+                raw[0].isspace()
+                or acc[-1].isspace()
+                or raw[0] in ",.;:!?)]}»'’-"
+                or acc[-1] in "'’-(«[{"
+            ):
+                acc += raw
+            else:
+                # Même en mode BPE, deux mots distincts peuvent se suivre sans
+                # espace si le fragment précédent finissait par une ponctuation.
+                if acc[-1] in ".?!,:;":
+                    acc += " " + raw
+                else:
+                    acc += raw
+        else:
+            if stripped[0] in ",.;:!?)]}»'’-" or acc[-1] in "'’-(«[{":
+                acc += stripped
+            else:
+                acc += " " + stripped
+
+    return re.sub(r"\s+", " ", acc).strip()
+
+
+def normalize_live_transcript(text: str) -> str:
+    """Nettoie les artefacts STT et applique la normalisation phonétique sûre.
+
+    Ne modifie jamais le vocabulaire français courant : retire uniquement les
+    balises parasites (``<noise>``, ``[musique]``...) et corrige les noms
+    propres techniques ambigus (``krome`` → ``Chrome``, ``quiti`` → ``Kitty``).
+    """
+    if not text:
+        return ""
+    cleaned = _STT_ARTIFACT_TAG_RE.sub(" ", str(text))
+    for pat, replacement in PHONETIC_REPLACEMENTS:
+        cleaned = pat.sub(replacement, cleaned)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_noise_only_transcript(text: str) -> str:
+    """Retourne un motif si la transcription est purement bruit/hallucination.
+
+    Volontairement très conservateur : n'écarte jamais une commande courte
+    valide (« oui », « non », « stop », « ferme-le »).
+    """
+    cleaned = normalize_live_transcript(text)
+    if not cleaned:
+        return "artefact sonore vide"
+    folded = _fold(cleaned)
+    if not folded:
+        return "ponctuation ou bruit seul"
+    if any(phrase in folded for phrase in _KNOWN_NOISE_HALLUCINATIONS):
+        return "hallucination audio connue"
+    tokens = folded.split()
+    if len(tokens) >= 5 and len(set(tokens)) <= 1:
+        return "répétition sans contenu"
+    if len(tokens) >= 8 and len(set(tokens)) / len(tokens) < 0.30:
+        return "répétition artificielle"
+    return ""
 
 
 def _fold(text: str) -> str:

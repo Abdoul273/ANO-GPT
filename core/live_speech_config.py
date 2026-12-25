@@ -84,11 +84,20 @@ def build_realtime_input_config(
             # l'écho en amont) : avec LOW, le VAD serveur attendait ~500-700 ms
             # et tronquait le début de la phrase d'interruption.
             aad_kwargs["start_of_speech_sensitivity"] = start_enum.START_SENSITIVITY_HIGH
+        end_enum = getattr(types_module, "EndSensitivity", None)
+        if end_enum is not None:
+            # Sensibilité de fin modérée (LOW) : évite de couper une phrase
+            # naturelle en plein milieu lors d'une courte hésitation.
+            aad_kwargs["end_of_speech_sensitivity"] = end_enum.END_SENSITIVITY_LOW
         # 450 ms de pré-tampon côté serveur : conserve toujours la toute
         # première syllabe même quand l'utilisateur coupe en plein mot.
         aad_kwargs["prefix_padding_ms"] = 450
         handling = types_module.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
     else:
+        end_enum = getattr(types_module, "EndSensitivity", None)
+        if end_enum is not None:
+            aad_kwargs["end_of_speech_sensitivity"] = end_enum.END_SENSITIVITY_LOW
+        aad_kwargs["prefix_padding_ms"] = 400
         handling = types_module.ActivityHandling.NO_INTERRUPTION
 
     return types_module.RealtimeInputConfig(
@@ -179,14 +188,28 @@ FRENCH_TECH_PHRASES = [
     "Visual Studio Code",
     "VS Code",
     "Terminal",
+    "Kitty",
+    "Nautilus",
+    "Antigravity",
+    "Caelestia",
     "Python",
+    "Flutter",
     "Git",
     "GitHub",
     "Docker",
     "Discord",
+    "Telegram",
     "Spotify",
     "VLC",
+    "mpv",
+    "TikTok",
+    "Instagram",
     "WhatsApp",
+    "Bluetooth",
+    "Wi-Fi",
+    "Ollama",
+    "scrcpy",
+    "pacman",
     "Hyprland",
     "EndeavourOS",
     "Conakry",

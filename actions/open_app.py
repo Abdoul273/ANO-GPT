@@ -1398,6 +1398,21 @@ def open_app(parameters=None, response=None, player=None, session_memory=None) -
     except (TypeError, ValueError):
         count = None
 
+    # ── Coréférence de réouverture (« rouvre-le », « remets-le ») ────────
+    try:
+        from core.working_context import is_reopen_pronoun_request
+        wc = session_memory.get("working_context") if isinstance(session_memory, dict) else None
+        if wc is not None and hasattr(wc, "resolve_reopen_target"):
+            if (app_name and is_reopen_pronoun_request(app_name)) or (
+                not app_name and description and is_reopen_pronoun_request(description)
+            ):
+                resolved = wc.resolve_reopen_target()
+                if resolved:
+                    app_name = resolved
+                    description = ""
+    except Exception:
+        pass
+
     # ── Lancement caché depuis la phrase naturelle ────────────────────────
     if not hidden and description and _HIDDEN_RE.search(description):
         hidden = True

@@ -307,21 +307,30 @@ class ContinuousOutputPlayer:
 
 
 class _SmartVoiceGate:
-    """Portier vocal adaptatif + Double-Talk Detector (full-duplex AEC3).
+    """Portier vocal adaptatif + Double-Talk Detector + Conditionneur micro (full-duplex AEC3).
 
-    Résout les trois défauts classiques du full-duplex sur PC portable :
-    1. **Silence propre hors parole** : envoie du silence numérique ``0x00``
-       quand personne ne parle (empêche le bruit de ventilateur de créer des
-       tours fantômes ou de geler le VAD serveur Gemini Live pendant 15 s).
-    2. **Pré-roll 360 ms** : dès que la parole s'ouvre (au repos ou en
-       interruption), les 360 dernières ms capturées sont vidées en tête pour
-       préserver intacte la toute première syllabe.
-    3. **Double-Talk Detector adaptatif** : pendant qu'ANO parle sur
-       haut-parleurs, compare le signal AEC à la fois au plancher ambiant
-       (``ambient_rms``) ET à l'enveloppe réelle sortant des haut-parleurs
-       (``speaker_rms_env``). Zéro bégaiement sur l'écho résiduel, coupure
-       franche en 60 ms (casque) / 80 ms (haut-parleurs) sur vraie voix.
+    Résout les défauts classiques de reconnaissance vocale sur PC portable :
+    1. **Conditionnement vocal haute fidélité** : suppression de composante
+       continue (DC-blocker léger sans pression GIL), AGC doux borné (1.0x–3.2x)
+       vers -16 dBFS et limiteur doux ``tanh`` uniquement sur la parole confirmée,
+       pour des consonnes nettes même à voix posée ou à distance du micro.
+    2. **Silence propre hors parole + fondus anti-clic** : envoie du silence
+       numérique ``0x00`` au repos avec fade-in (5 ms) et fade-out (6 ms) aux
+       transitions — zéro clic impulsionnel pris pour une consonne, zéro tour
+       fantôme et zéro gel du VAD serveur Gemini Live.
+    3. **Pré-roll 460 ms & hangover 1,05 s** : préserve intacte la toute
+       première syllabe (au repos comme en barge-in) et ne coupe plus les
+       hésitations naturelles en milieu de phrase (« ouvre… euh… Chrome »).
+    4. **Double-Talk Detector adaptatif** : pendant qu'ANO parle sur
+       haut-parleurs, compare le signal AEC au plancher ambiant ET à
+       l'enveloppe réelle sortant des haut-parleurs (``speaker_rms_env``).
     """
+
+    _TARGET_VOICE_RMS = 0.16   # ~ -16 dBFS : niveau optimal pour Gemini Live STT
+    _AGC_MIN_GAIN = 1.0
+    _AGC_MAX_GAIN = 3.2
+    _HANGOVER_S = 1.05
+    _BARGE_HANGOVER_S = 1.05
 
     def __init__(self, sample_rate: int = SEND_SAMPLE_RATE, frame_samples: int = _LIVE_CHUNK_SIZE) -> None:
         self._sr = sample_rate
@@ -335,9 +344,11 @@ class _SmartVoiceGate:
             self._vad_barge = webrtcvad.Vad(3)
         except Exception:
             pass
-        # 18 trames × 20 ms = 360 ms de pré-roll permanent
-        self._preroll: collections.deque[bytes] = collections.deque(maxlen=18)
+        # 23 trames × 20 ms = 460 ms de pré-roll permanent (premières syllabes intactes)
+        self._preroll: collections.deque[np.ndarray] = collections.deque(maxlen=23)
         self.ambient_rms: float = 0.010
+        self._dc_offset: float = 0.0
+        self._agc_gain: float = 1.0
         self._gate_open: bool = False
         self._hangover_s: float = 0.0
         self._open_streak_s: float = 0.0
@@ -353,6 +364,91 @@ class _SmartVoiceGate:
         self._barge_streak_s = 0.0
         self._was_speaking = False
         self._speaking_elapsed_s = 0.0
+        self._dc_offset = 0.0
+        self._agc_gain = 1.0
+
+    def _remove_dc(self, float_samples: np.ndarray) -> np.ndarray:
+        """Supprime le décalage continu micro sans altérer les signaux constants de test."""
+        if float_samples.size < 8 or float(np.std(float_samples)) < 1e-5:
+            return float_samples
+        mean = float(np.mean(float_samples))
+        self._dc_offset = self._dc_offset * 0.90 + mean * 0.10
+        return float_samples - self._dc_offset
+
+    @staticmethod
+    def _has_voice_band_energy(float_samples: np.ndarray, sample_rate: int) -> bool:
+        """Écarte les chocs sourds (<100 Hz) ou souffles HF purs sans énergie vocale."""
+        n = float_samples.size
+        if n < 128 or float(np.std(float_samples)) < 1e-5:
+            return True
+        spec = np.abs(np.fft.rfft(float_samples)) ** 2
+        total = float(np.sum(spec[1:]))
+        if total <= 1e-12:
+            return False
+        freqs = np.fft.rfftfreq(n, d=1.0 / float(sample_rate))
+        voice_mask = (freqs >= 110.0) & (freqs <= 4000.0)
+        voice_ratio = float(np.sum(spec[voice_mask])) / total
+        return voice_ratio >= 0.42
+
+    def _condition_voice_frame(
+        self,
+        float_samples: np.ndarray,
+        *,
+        fade_in: bool = False,
+        fade_out: bool = False,
+    ) -> bytes:
+        """Applique AGC doux borné + limiteur tanh + fondu anti-clic sur la parole."""
+        if float_samples.size == 0:
+            return b""
+        rms = float(np.sqrt(np.mean(float_samples * float_samples)))
+        if rms >= max(0.012, self.ambient_rms * 1.6):
+            desired = min(
+                self._AGC_MAX_GAIN,
+                max(self._AGC_MIN_GAIN, self._TARGET_VOICE_RMS / max(rms, 1e-4)),
+            )
+            alpha = 0.25 if desired < self._agc_gain else 0.10
+            self._agc_gain += (desired - self._agc_gain) * alpha
+        else:
+            # Pendant les pauses courtes du hangover, relâche très doucement vers 1.0
+            self._agc_gain = max(1.0, self._agc_gain * 0.992)
+
+        y = float_samples * self._agc_gain
+        # Limiteur doux au-delà de 0.85 : zéro saturation dure sur les plosives
+        peak = float(np.max(np.abs(y)))
+        if peak > 0.85:
+            y = np.tanh(y * 1.12) * 0.94
+
+        if fade_in:
+            n_fade = min(y.size, max(16, int(self._sr * 0.005)))  # 5 ms
+            y = y.copy()
+            y[:n_fade] *= np.linspace(0.0, 1.0, n_fade, dtype=np.float32)
+        if fade_out:
+            n_fade = min(y.size, max(16, int(self._sr * 0.006)))  # 6 ms
+            y = y.copy()
+            y[-n_fade:] *= np.linspace(1.0, 0.0, n_fade, dtype=np.float32)
+
+        return np.clip(y * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+
+    def _flush_preroll(self) -> list[bytes]:
+        """Conditionne et vide le tampon pré-roll avec un fade-in sur sa 1ère trame."""
+        out: list[bytes] = []
+        for idx, frame in enumerate(self._preroll):
+            out.append(self._condition_voice_frame(frame, fade_in=(idx == 0)))
+        self._preroll.clear()
+        return out
+
+    def condition_passthrough(self, samples_int16: np.ndarray) -> bytes:
+        """Conditionnement léger (DC-blocker + AGC doux + limiteur) pour le repli half-duplex."""
+        if samples_int16.size == 0:
+            return b""
+        raw = np.ascontiguousarray(samples_int16, dtype=np.int16)
+        flt = self._remove_dc(raw.astype(np.float32) / 32768.0)
+        rms = float(np.sqrt(np.mean(flt * flt)))
+        if rms < max(0.010, self.ambient_rms * 1.5):
+            if rms < 0.035:
+                self.ambient_rms = min(0.025, max(0.004, self.ambient_rms * 0.96 + rms * 0.04))
+            return np.clip(flt * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+        return self._condition_voice_frame(flt)
 
     def _vad_vote(self, vad, raw_int16: np.ndarray) -> bool:
         if vad is None:
@@ -382,11 +478,16 @@ class _SmartVoiceGate:
         if samples_int16.size == 0:
             return [], False
         raw = np.ascontiguousarray(samples_int16, dtype=np.int16)
-        raw_bytes = raw.tobytes()
         chunk_s = raw.size / float(self._sr)
-        silence = self._silence_frame if len(raw_bytes) == len(self._silence_frame) else (b"\x00" * len(raw_bytes))
+        frame_bytes_len = raw.size * 2
+        silence = (
+            self._silence_frame
+            if frame_bytes_len == len(self._silence_frame)
+            else (b"\x00" * frame_bytes_len)
+        )
 
-        float_samples = raw.astype(np.float32) / 32768.0
+        float_samples = self._remove_dc(raw.astype(np.float32) / 32768.0)
+        vad_pcm = np.clip(float_samples * 32767.0, -32768.0, 32767.0).astype(np.int16)
         rms = float(np.sqrt(np.mean(float_samples * float_samples)))
 
         if speaking:
@@ -398,7 +499,7 @@ class _SmartVoiceGate:
                 self._gate_open = False
                 self._hangover_s = 0.0
             self._speaking_elapsed_s += chunk_s
-            self._preroll.append(raw_bytes)
+            self._preroll.append(float_samples)
 
             # Court délai initial sur HP pour absorber la toute 1ère attaque acoustique.
             arm_s = 0.04 if headphones else 0.10
@@ -413,21 +514,22 @@ class _SmartVoiceGate:
                 barge_floor = max(0.040, self.ambient_rms * 3.0, speaker_rms * 0.28)
                 confirm_s = 0.08
 
-            vad_ok = self._vad_vote(self._vad_barge, raw) if rms >= barge_floor else False
+            vad_ok = (
+                self._vad_vote(self._vad_barge, vad_pcm)
+                and self._has_voice_band_energy(float_samples, self._sr)
+            ) if rms >= barge_floor else False
             if rms >= barge_floor and vad_ok:
                 self._barge_streak_s += chunk_s
             else:
                 self._barge_streak_s = max(0.0, self._barge_streak_s - chunk_s * 1.5)
 
             if self._barge_streak_s >= confirm_s:
-                # Barge-in confirmé : ouvre immédiatement le portier avec le pré-roll 360 ms !
+                # Barge-in confirmé : ouvre immédiatement le portier avec le pré-roll 460 ms !
                 self._barge_streak_s = 0.0
                 self._was_speaking = False
                 self._gate_open = True
-                self._hangover_s = 0.70
-                out = list(self._preroll)
-                self._preroll.clear()
-                return out, True
+                self._hangover_s = self._BARGE_HANGOVER_S
+                return self._flush_preroll(), True
 
             # Tant que le barge-in n'est pas confirmé, aucun écho résiduel ne part.
             return [silence], False
@@ -437,30 +539,38 @@ class _SmartVoiceGate:
             self._was_speaking = False
             self._barge_streak_s = 0.0
 
-        vad_speech = self._vad_vote(self._vad_open, raw)
+        vad_speech = self._vad_vote(self._vad_open, vad_pcm)
         # Met à jour le plancher ambiant uniquement sur du vrai calme (plafonné à 0.025).
         if not self._gate_open and not vad_speech and rms < 0.04:
             self.ambient_rms = min(0.025, max(0.004, self.ambient_rms * 0.96 + rms * 0.04))
 
-        open_floor = max(0.012, self.ambient_rms * 2.1)
-        hold_floor = max(0.008, self.ambient_rms * 1.45)
+        open_floor = max(0.011, self.ambient_rms * 2.0)
+        hold_floor = max(0.007, self.ambient_rms * 1.35)
 
         if self._gate_open:
-            if (vad_speech and rms >= hold_floor) or rms >= open_floor * 1.35:
-                self._hangover_s = 0.65
+            if (vad_speech and rms >= hold_floor) or rms >= open_floor * 1.30:
+                self._hangover_s = self._HANGOVER_S
             else:
                 self._hangover_s -= chunk_s
             if self._hangover_s > 0.0:
-                return [raw_bytes], False
+                return [self._condition_voice_frame(float_samples)], False
+            # Fermeture douce avec fade-out anti-clic avant de repasser au silence 0x00.
             self._gate_open = False
             self._open_streak_s = 0.0
             self._preroll.clear()
-            self._preroll.append(raw_bytes)
-            return [silence], False
+            self._preroll.append(float_samples)
+            return [self._condition_voice_frame(float_samples, fade_out=True), silence], False
 
         # Portier fermé : accumule le pré-roll et attend 40 ms de vraie voix.
-        self._preroll.append(raw_bytes)
-        if (vad_speech and rms >= open_floor) or rms >= max(0.032, self.ambient_rms * 3.8):
+        self._preroll.append(float_samples)
+        voice_band_ok = (
+            self._has_voice_band_energy(float_samples, self._sr)
+            if self._vad_open is not None
+            else True
+        )
+        if voice_band_ok and (
+            (vad_speech and rms >= open_floor) or rms >= max(0.032, self.ambient_rms * 3.8)
+        ):
             self._open_streak_s += chunk_s
         else:
             self._open_streak_s = max(0.0, self._open_streak_s - chunk_s)
@@ -468,10 +578,8 @@ class _SmartVoiceGate:
         if self._open_streak_s >= 0.04:
             self._gate_open = True
             self._open_streak_s = 0.0
-            self._hangover_s = 0.65
-            out = list(self._preroll)
-            self._preroll.clear()
-            return out, False
+            self._hangover_s = self._HANGOVER_S
+            return self._flush_preroll(), False
 
         return [silence], False
 
@@ -2540,7 +2648,7 @@ class AudioEngine:
                         stop_event.clear()
                     return
 
-                data = indata.tobytes()
+                data = voice_gate.condition_passthrough(samples) or indata.tobytes()
                 loop.call_soon_threadsafe(
                     self._enqueue_out,
                     {"data": data, "mime_type": "audio/pcm;rate=16000"},

@@ -697,7 +697,9 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
         self._event_bridge = EventBusBridge(self._event_bus)
         self._asst_name     = "ANO-GPT"   # updated each session from config
         self.session              = None
-        self._tool_session_memory = {}   # état persistant inter-tours pour les tools (ex: désambiguïsation close_app)
+        from core.working_context import WorkingContext
+        self._working_context     = WorkingContext()
+        self._tool_session_memory = {"working_context": self._working_context}   # état persistant inter-tours pour les tools (coréférences, désambiguïsation close_app)
         self._agent_tool_table = None    # table MCP, construite au premier appel
         self._plugins = PluginRegistry(
             Path(__file__).resolve().parent / "plugins",
@@ -1279,7 +1281,7 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
             assistant_text = " ".join((assistant_text or "").split())
             if user_text or assistant_text:
                 self._recent_live_turns.append((user_text, assistant_text))
-                del self._recent_live_turns[:-4]
+                del self._recent_live_turns[:-10]
             if self._episode.idle_seconds > 600:
                 self._flush_episode("silence")
             self._episode.add_turn(user_text, assistant_text)
