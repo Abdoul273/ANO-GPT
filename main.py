@@ -530,6 +530,7 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
     _clear_interrupted = AudioEngine._clear_interrupted
     interrupt = AudioEngine.interrupt
     handle_server_interrupted = AudioEngine.handle_server_interrupted
+    stop_local_playback = AudioEngine.stop_local_playback
     discard_model_audio = AudioEngine.discard_model_audio
     _end_discarded_turn = AudioEngine._end_discarded_turn
     _DISCARD_TURN_MAX_S = AudioEngine._DISCARD_TURN_MAX_S
@@ -761,6 +762,7 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
         self._full_duplex_active: bool | None = None
         self._headphones_active: bool = False
         self._barge_duck_until: float = 0.0
+        self._barge_mute_until: float = 0.0
         self._output_reopen_evt: threading.Event | None = None
         # Une recherche profonde peut durer plus longtemps que le délai accordé
         # à un appel d'outil par Gemini Live. Elle vit donc hors du tour Live,

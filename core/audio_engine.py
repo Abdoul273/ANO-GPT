@@ -135,23 +135,29 @@ CHANNELS = 1
 SEND_SAMPLE_RATE = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE = 1024
+# Trame native WebRTC / Gemini Live (20 ms à 16 kHz) pour le flux full-duplex :
+# divise la latence d'entrée par ~5 par rapport à CHUNK_SIZE=1024 + latency="high".
+_LIVE_CHUNK_SIZE = 320
 _OUTPUT_SLICE_MS = 20
-_OUTPUT_LATENCY_S = 0.04
+_OUTPUT_LATENCY_S = 0.03
 # Réserve courte au début d'une réponse : absorbe les rafales réseau tout en
-# gardant le démarrage vocal et la coupure aussi vifs que Gemini Live (< 60 ms).
-_OUTPUT_PREFILL_S = 0.05
+# gardant le démarrage vocal et la coupure aussi vifs que Gemini Live (< 50 ms).
+_OUTPUT_PREFILL_S = 0.04
 _DUCK_GAIN = 0.18
 _DUCK_HOLD_S = 0.65
+_MUTE_HOLD_S = 0.65
 
 
 class _LocalBargeDucker:
-    """Détecteur vocal léger (C pur via webrtcvad) pour ducking préemptif.
+    """Détecteur vocal ultra-rapide (C pur via webrtcvad) pour barge-in instantané.
 
     Tourne uniquement sur un flux déjà débarrassé de l'écho (PipeWire WebRTC
-    AEC3 ou casque). Il ne coupe jamais la session lui-même — il baisse
-    simplement la voix de l'assistant à -15 dB en ~120 ms pendant que Gemini
-    Live confirme ``server_content.interrupted``. Un faux positif (bruit
-    parasite) remonte donc silencieusement en 500 ms sans casser la réponse.
+    AEC3 ou casque). Deux niveaux de réaction :
+    - ``"mute"`` (~60 ms de voix confirmée) : silence immédiat des enceintes
+      (0 dB → 0.0) pour éliminer tout double-talk AEC dès la première syllabe.
+    - ``"cut"`` (~240 ms de voix continue) : purge définitive de la lecture
+      locale même si le serveur avait déjà fini sa génération (``turn_complete``
+      déjà reçu) et n'enverra donc jamais ``server_content.interrupted``.
     """
 
     def __init__(self, sample_rate: int = SEND_SAMPLE_RATE) -> None:
@@ -171,10 +177,11 @@ class _LocalBargeDucker:
         self._speaking_elapsed_s = 0.0
         self._voice_streak_s = 0.0
 
-    def process(self, samples_int16: np.ndarray, *, speaking: bool, headphones: bool) -> bool:
+    def detect(self, samples_int16: np.ndarray, *, speaking: bool, headphones: bool) -> str:
+        """Retourne ``""``, ``"mute"`` (silence immédiat) ou ``"cut"`` (purge définitive)."""
         if not speaking or samples_int16.size == 0:
             self.reset()
-            return False
+            return ""
         chunk_s = samples_int16.size / float(self._sr)
         if not self._was_speaking:
             self._was_speaking = True
@@ -182,17 +189,17 @@ class _LocalBargeDucker:
             self._voice_streak_s = 0.0
         self._speaking_elapsed_s += chunk_s
 
-        # Laisser WebRTC AEC converger sur les premières syllabes en haut-parleurs.
-        arm_s = 0.08 if headphones else 0.22
+        # Très bref armement anti-transitoire au tout début de la réponse.
+        arm_s = 0.03 if headphones else 0.06
         if self._speaking_elapsed_s < arm_s:
-            return False
+            return ""
 
         float_samples = samples_int16.astype(np.float32) / 32768.0
         rms = float(np.sqrt(np.mean(float_samples * float_samples)))
-        rms_floor = 0.015 if headphones else 0.024
+        rms_floor = 0.014 if headphones else 0.020
         if rms < rms_floor:
-            self._voice_streak_s = max(0.0, self._voice_streak_s - chunk_s)
-            return False
+            self._voice_streak_s = max(0.0, self._voice_streak_s - chunk_s * 1.5)
+            return ""
 
         speech = True
         if self._vad is not None:
@@ -213,10 +220,18 @@ class _LocalBargeDucker:
         if speech:
             self._voice_streak_s += chunk_s
         else:
-            self._voice_streak_s = max(0.0, self._voice_streak_s - chunk_s)
+            self._voice_streak_s = max(0.0, self._voice_streak_s - chunk_s * 1.5)
 
-        confirm_s = 0.09 if headphones else 0.12
-        return self._voice_streak_s >= confirm_s
+        cut_s = 0.18 if headphones else 0.24
+        if self._voice_streak_s >= cut_s:
+            return "cut"
+        mute_s = 0.04 if headphones else 0.06
+        if self._voice_streak_s >= mute_s:
+            return "mute"
+        return ""
+
+    def process(self, samples_int16: np.ndarray, *, speaking: bool, headphones: bool) -> bool:
+        return bool(self.detect(samples_int16, speaking=speaking, headphones=headphones))
 
 
 def _apply_duck_gain(chunk: bytes, start_gain: float, end_gain: float) -> bytes:
@@ -764,6 +779,7 @@ class AudioEngine:
           et la prochaine réponse du modèle passent sans aucune perte.
         """
         self._barge_duck_until = 0.0
+        self._barge_mute_until = 0.0
         self._model_turn_active = False
         self._is_thinking = False
         self._audio_turn_active = False
@@ -813,6 +829,56 @@ class AudioEngine:
 
         turn_done = getattr(self, "_turn_done_event", None)
         if turn_done is not None:
+            turn_done.set()
+
+        ui = getattr(self, "ui", None)
+        if ui is not None and hasattr(ui, "set_state") and not getattr(ui, "muted", False):
+            ui.set_state("LISTENING")
+
+    def stop_local_playback(self) -> None:
+        """Coupe immédiatement la lecture audio restante en full-duplex.
+
+        Essentiel quand Gemini Live a déjà fini de générer sa réponse
+        (``turn_complete`` déjà reçu à 5× la vitesse temps réel) mais que la
+        file audio locale contient encore 2 à 4 s de parole à jouer : le serveur
+        n'envoie alors jamais ``sc.interrupted``. Cette coupe rend les enceintes
+        instantanément muettes (< 20 ms) sans toucher à ``_interrupted`` ni à
+        ``_speech_output_epoch``, afin que toute la nouvelle phrase de
+        l'utilisateur arrive claire et entière à Gemini Live.
+        """
+        self._barge_duck_until = 0.0
+        self._barge_mute_until = 0.0
+        self._audio_turn_active = False
+
+        abort_event = getattr(self, "_audio_abort_event", None)
+        if abort_event is not None:
+            abort_event.set()
+
+        q = getattr(self, "audio_in_queue", None)
+        drained = 0
+        if q is not None:
+            while True:
+                try:
+                    q.get_nowait()
+                    drained += 1
+                except Exception:
+                    break
+        if drained:
+            print(f"[ANO-GPT] ✋ Lecture locale coupée — {drained} blocs audio purgés")
+
+        if getattr(self, "_speech_display_open", False):
+            ui = getattr(self, "ui", None)
+            if ui is not None and hasattr(ui, "write_log"):
+                ui.write_log("[INLINE_END]")
+            self._speech_display_open = False
+
+        if hasattr(self, "_reset_speech_sync"):
+            self._reset_speech_sync()
+
+        self.set_speaking(False)
+
+        turn_done = getattr(self, "_turn_done_event", None)
+        if turn_done is not None and not getattr(self, "_model_turn_active", False):
             turn_done.set()
 
         ui = getattr(self, "ui", None)
@@ -2027,6 +2093,7 @@ class AudioEngine:
         self._wake = None
         self._duplex_filter = None
         self._barge_duck_until = 0.0
+        self._barge_mute_until = 0.0
         ducker = _LocalBargeDucker(SEND_SAMPLE_RATE)
 
         # Pendant une lecture musique, le flux ne doit *jamais* atteindre
@@ -2130,12 +2197,27 @@ class AudioEngine:
                         ducker.reset()
                         return
                     if speaking:
-                        if ducker.process(
+                        action = ducker.detect(
                             samples,
                             speaking=True,
                             headphones=bool(getattr(self, "_headphones_active", False)),
-                        ):
-                            self._barge_duck_until = time.monotonic() + _DUCK_HOLD_S
+                        )
+                        if action == "cut" or (action == "mute" and not model_active):
+                            # Coupure immédiate et définitive de la lecture
+                            # locale : silence complet des enceintes (< 20 ms),
+                            # 0 double-talk AEC sur la suite de ta phrase.
+                            ducker.reset()
+                            loop.call_soon_threadsafe(self.stop_local_playback)
+                        elif action == "mute":
+                            # Le serveur génère encore : silence préemptif
+                            # immédiat des enceintes (réversible si faux positif)
+                            # + retour visuel LISTENING instantané.
+                            was_muted = time.monotonic() < float(
+                                getattr(self, "_barge_mute_until", 0.0) or 0.0
+                            )
+                            self._barge_mute_until = time.monotonic() + _MUTE_HOLD_S
+                            if not was_muted:
+                                loop.call_soon_threadsafe(self.ui.set_state, "LISTENING")
                     else:
                         ducker.reset()
                 else:
@@ -2198,6 +2280,7 @@ class AudioEngine:
                 reopen.clear()
                 ducker.reset()
                 self._barge_duck_until = 0.0
+                self._barge_mute_until = 0.0
                 # Re-sélectionne le micro matériel et nettoie d'éventuels
                 # modules AEC orphelins avant de réarmer la chaîne.
                 chosen = None
@@ -2271,10 +2354,10 @@ class AudioEngine:
                                 samplerate=SEND_SAMPLE_RATE,
                                 channels=CHANNELS,
                                 dtype="int16",
-                                blocksize=CHUNK_SIZE,
+                                blocksize=_LIVE_CHUNK_SIZE if use_full_duplex else CHUNK_SIZE,
                                 callback=callback,
                                 device=device,
-                                latency="high",
+                                latency="low" if use_full_duplex else "high",
                             )
                             stream.start()
                         finally:
@@ -2552,6 +2635,25 @@ class AudioEngine:
                         await asyncio.sleep(0.005)
                 if abort_event is not None and abort_event.is_set():
                     continue
+
+                # Silence préemptif immédiat (< 20 ms) quand l'utilisateur
+                # commence à parler en full-duplex pendant que le modèle génère
+                # encore : zéro son dans les enceintes → zéro double-talk AEC →
+                # Gemini Live reçoit chaque syllabe claire dès le 1er mot.
+                mute_until = float(getattr(self, "_barge_mute_until", 0.0) or 0.0)
+                if mute_until > time.monotonic():
+                    if stream is not None:
+                        _close_stream(abort=True)
+                    while (
+                        time.monotonic() < float(getattr(self, "_barge_mute_until", 0.0) or 0.0)
+                        and not (abort_event is not None and abort_event.is_set())
+                    ):
+                        await asyncio.sleep(0.015)
+                    if abort_event is not None and abort_event.is_set():
+                        _close_stream(abort=True)
+                        abort_event.clear()
+                        duck_gain = 1.0
+                        continue
 
                 # Une seule tranche (~20 ms) : le signal d'interruption peut
                 # reprendre la main entre chaque bloc sans course PortAudio.

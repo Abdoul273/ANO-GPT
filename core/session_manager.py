@@ -1423,6 +1423,7 @@ class SessionManager:
     async def _receive_audio(self):
         print("[JARVIS] 👂 Recv started")
         out_buf, in_buf = [], []
+        active_turn_user_in = ""
         camera_close_feedback = ""
         _speaking_started = False
         _user_started = False
@@ -1484,12 +1485,40 @@ class SessionManager:
                 await active_session.send_tool_response(function_responses=remaining)
             self._live_user_text = ""
 
+        def _archive_user_turn() -> None:
+            nonlocal active_turn_user_in, _user_started
+            if in_buf:
+                merged_prev = " ".join(in_buf).strip()
+                if merged_prev:
+                    active_turn_user_in = merged_prev
+                    try:
+                        self.ui.set_user_transcript(merged_prev, final=True)
+                    except Exception:
+                        pass
+                in_buf.clear()
+            if _user_started:
+                self.ui.write_log("[INLINE_END]")
+                _user_started = False
+
         try:
             while True:
                 async for response in self.session.receive():
                     self._last_server_message_at = time.monotonic()
                     if response.tool_call is not None:
                         self._awaiting_server_since = 0.0
+
+                    # Signal serveur précoce de début de parole (avant même
+                    # sc.interrupted ou quand turn_complete est déjà passé) :
+                    # coupe immédiatement le reste du buffer audio local.
+                    if getattr(self, "_full_duplex_active", False) and getattr(self, "_is_speaking", False):
+                        va = getattr(response, "voice_activity", None)
+                        va_type = str(getattr(va, "voice_activity_type", "") or "")
+                        vad_sig = getattr(response, "voice_activity_detection_signal", None)
+                        vad_type = str(getattr(vad_sig, "vad_signal_type", "") or "")
+                        if "ACTIVITY_START" in va_type or "VAD_SIGNAL_TYPE_SOS" in vad_type:
+                            stop_fn = getattr(self, "stop_local_playback", None)
+                            if callable(stop_fn):
+                                stop_fn()
 
                     # Annulation d'outils en vol (l'utilisateur a interrompu
                     # pendant qu'un outil s'exécutait — protocole Gemini Live).
@@ -1542,9 +1571,8 @@ class SessionManager:
                         # réponse ; elle pouvait alors écraser le fil courant.
                         self._live_user_text = ""
                         if not self._model_turn_active:
-                            # Le modèle recommence à parler : l'interruption
-                            # précédente est close, quoi qu'il soit advenu de
-                            # son turn_complete.
+                            # Archive la phrase précédente et clôt l'interruption.
+                            _archive_user_turn()
                             self._clear_interrupted()
                         self._model_turn_active = True
                         bus = getattr(self, "_event_bus", None)
@@ -1597,8 +1625,16 @@ class SessionManager:
                         # contexte, les outils ou les actions de l'assistant.
                         interim = getattr(sc, "interim_input_transcription", None)
                         interim_text = _clean_transcript(getattr(interim, "text", ""))
-                        if interim_text and getattr(self, "_activity_open", False):
-                            self.ui.set_user_transcript(interim_text)
+                        if interim_text:
+                            if (
+                                getattr(self, "_full_duplex_active", False)
+                                and getattr(self, "_is_speaking", False)
+                            ):
+                                stop_fn = getattr(self, "stop_local_playback", None)
+                                if callable(stop_fn):
+                                    stop_fn()
+                            if getattr(self, "_activity_open", False) or getattr(self, "_full_duplex_active", False):
+                                self.ui.set_user_transcript(interim_text)
 
                         # Extraction des Thinking Tokens (Gemini 2.0 Flash Thinking)
                         if getattr(sc, "model_turn", None):
@@ -1630,6 +1666,7 @@ class SessionManager:
                                     self._audio_turn_active = False
                                     self._clear_interrupted()
                                 out_buf = []
+                                active_turn_user_in = ""
                                 _speaking_started = False
                                 tstat = {"rx": 0, "drop": 0, "enq": 0, "silence": 0, "events": []}
                                 if awaiting_interrupt_transcript:
@@ -1668,6 +1705,7 @@ class SessionManager:
                             # Transcription sans PCM = demande bien prise en charge.
                             self._live_user_text = ""
                             if not self._model_turn_active:
+                                _archive_user_turn()
                                 self._clear_interrupted()
                             self._model_turn_active = True
                             txt = _clean_transcript(sc.output_transcription.text)
@@ -1691,6 +1729,17 @@ class SessionManager:
                             if txt and (not in_buf or in_buf[-1] != txt):
                                 awaiting_interrupt_transcript = False
                                 phantom_interrupts = 0
+                                # Si l'assistant joue encore la fin du tour
+                                # précédent alors que Gemini transcrit déjà un
+                                # nouveau mot de l'utilisateur, couper tout de
+                                # suite la lecture restante (zéro double-talk).
+                                if (
+                                    getattr(self, "_full_duplex_active", False)
+                                    and getattr(self, "_is_speaking", False)
+                                ):
+                                    stop_fn = getattr(self, "stop_local_playback", None)
+                                    if callable(stop_fn):
+                                        stop_fn()
                                 # Les sous-titres instantanés s'effacent : la
                                 # transcription de Live prend l'écran.
                                 captions = getattr(self, "_live_captions", None)
@@ -1851,7 +1900,8 @@ class SessionManager:
                                 out_buf = []
                                 continue
 
-                            full_in = " ".join(in_buf).strip()
+                            full_in = " ".join(in_buf).strip() or active_turn_user_in
+                            active_turn_user_in = ""
                             if full_in:
                                 # Tour terminé : la phrase se fige, ce qui montre
                                 # qu'elle a bien été prise en compte en entier.

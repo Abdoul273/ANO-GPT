@@ -40,13 +40,14 @@ def test_build_realtime_input_config_full_duplex_et_half_duplex():
     cfg_spk = build_realtime_input_config({}, full_duplex_active=True, headphones=False)
     dump_spk = cfg_spk.model_dump(by_alias=True, exclude_none=True)
     assert dump_spk["activityHandling"] == "START_OF_ACTIVITY_INTERRUPTS"
-    assert dump_spk["automaticActivityDetection"]["startOfSpeechSensitivity"] == "START_SENSITIVITY_LOW"
-    assert dump_spk["automaticActivityDetection"]["prefixPaddingMs"] == 120
+    assert dump_spk["automaticActivityDetection"]["startOfSpeechSensitivity"] == "START_SENSITIVITY_HIGH"
+    assert dump_spk["automaticActivityDetection"]["prefixPaddingMs"] == 450
 
     cfg_hp = build_realtime_input_config({}, full_duplex_active=True, headphones=True)
     dump_hp = cfg_hp.model_dump(by_alias=True, exclude_none=True)
     assert dump_hp["activityHandling"] == "START_OF_ACTIVITY_INTERRUPTS"
     assert dump_hp["automaticActivityDetection"]["startOfSpeechSensitivity"] == "START_SENSITIVITY_HIGH"
+    assert dump_hp["automaticActivityDetection"]["prefixPaddingMs"] == 450
 
     cfg_half = build_realtime_input_config({}, full_duplex_active=False)
     dump_half = cfg_half.model_dump(by_alias=True, exclude_none=True)
@@ -308,22 +309,192 @@ def test_apply_duck_gain_preserve_identite_et_attenue_proprement():
 def test_local_barge_ducker_respecte_armement_et_silence():
     ducker = _LocalBargeDucker(16000)
     ducker._vad = None  # déterministe en test unitaire
-    quiet = np.zeros(1024, dtype=np.int16)
-    loud = (np.ones(1024, dtype=np.int16) * 4000).astype(np.int16)
+    quiet = np.zeros(320, dtype=np.int16)  # 20 ms
+    loud = (np.ones(320, dtype=np.int16) * 4000).astype(np.int16)
 
     # Silence ne déclenche jamais
-    for _ in range(10):
-        assert ducker.process(quiet, speaking=True, headphones=False) is False
+    for _ in range(20):
+        assert ducker.detect(quiet, speaking=True, headphones=False) == ""
 
-    # Voix forte : pendant l'armement (< 220 ms sur HP) pas encore déclenché, puis oui
+    # Voix forte : silence préemptif ("mute") en ~120 ms (arm 60 ms + confirm 60 ms),
+    # puis coupure définitive ("cut") après ~300 ms de voix continue.
     ducker.reset()
-    triggered = False
-    for idx in range(8):
-        if ducker.process(loud, speaking=True, headphones=False):
-            triggered = True
-            assert idx >= 4  # au moins 220 ms d'armement + confirmation
-            break
-    assert triggered is True
+    actions = [ducker.detect(loud, speaking=True, headphones=False) for _ in range(18)]
+    first_mute = actions.index("mute")
+    first_cut = actions.index("cut")
+    assert 3 <= first_mute <= 6
+    assert first_cut > first_mute
+
+
+def test_stop_local_playback_coupe_file_locale_sans_bloquer_le_nouveau_tour():
+    logs: list[str] = []
+    states: list[str] = []
+    host = SimpleNamespace(
+        _speech_output_epoch=4,
+        _barge_duck_until=time.monotonic() + 1.0,
+        _barge_mute_until=time.monotonic() + 1.0,
+        _model_turn_active=False,
+        _audio_turn_active=True,
+        _interrupted=False,
+        _is_speaking=True,
+        _speaking_lock=threading.Lock(),
+        _audio_abort_event=threading.Event(),
+        _speech_display_open=True,
+        _turn_done_event=asyncio.Event(),
+        audio_in_queue=asyncio.Queue(),
+        speech_text_queue=asyncio.Queue(),
+        ui=SimpleNamespace(muted=False, write_log=logs.append, set_state=states.append),
+    )
+    host._drain_spoken_text_queue = lambda: AudioEngine._drain_spoken_text_queue(host)
+    host._reset_speech_sync = lambda: AudioEngine._reset_speech_sync(host)
+    host.set_speaking = lambda value: AudioEngine.set_speaking(host, value)
+    host.audio_in_queue.put_nowait(b"rest1")
+    host.audio_in_queue.put_nowait(b"rest2")
+
+    AudioEngine.stop_local_playback(host)
+
+    assert host.audio_in_queue.empty()
+    assert host._audio_abort_event.is_set()
+    assert host._interrupted is False
+    assert host._speech_output_epoch == 4
+    assert host._turn_done_event.is_set()
+    assert "[INLINE_END]" in logs
+    assert states[-1] == "LISTENING"
+
+
+def test_receive_audio_coupe_lecture_locale_sur_input_transcription_et_separe_les_tours(monkeypatch):
+    from core import session_manager as sm
+
+    monkeypatch.setattr(sm, "_voice_engine_settings", lambda: {})
+    monkeypatch.setattr(sm, "voice_settings_for_mode", lambda s: {"voice_provider": "gemini"})
+    monkeypatch.setattr(sm, "_live_audio_data", lambda _r: b"")
+
+    async def scenario():
+        logs: list[str] = []
+        remembered: list[tuple[str, str]] = []
+        stop_calls = []
+
+        host = SimpleNamespace(
+            _full_duplex_active=True,
+            _headphones_active=False,
+            _interrupted=False,
+            _noise_turn=False,
+            _model_turn_active=False,
+            _is_speaking=True,
+            _is_thinking=False,
+            _pending_vision=None,
+            _vision_close_pending=False,
+            _dashboard=None,
+            _speech_display_open=False,
+            _audio_played_sec=0.0,
+            _turn_done_event=asyncio.Event(),
+            _active_tool_tasks=set(),
+            _tool_tasks_by_id={},
+            _tool_session_memory={},
+            _last_voice_audio_ms=0.0,
+            _conversation_language="fr-FR",
+            speech_text_queue=asyncio.Queue(),
+            audio_in_queue=asyncio.Queue(),
+            ui=SimpleNamespace(
+                write_log=logs.append,
+                set_state=lambda _s: None,
+                set_user_transcript=lambda _t, final=False: None,
+                muted=False,
+            ),
+            thought_streamer=SimpleNamespace(
+                on_speaking_start=Mock(),
+                on_turn_complete=Mock(),
+                interrupt=Mock(),
+            ),
+            discard_model_audio=lambda: False,
+            _clear_interrupted=Mock(),
+            _end_discarded_turn=Mock(),
+            _finish_silent_turn=Mock(),
+            _remember_turn=lambda u, a: remembered.append((u, a)),
+            _inject_turn_context=lambda _u: asyncio.sleep(0),
+            _fallback_after_bad_voice=Mock(),
+            _maybe_show_clock_particles=Mock(),
+            _check_unbacked_claim=Mock(return_value=False),
+            _screen_foreign_transcript=lambda _t: False,
+            _try_switch_conversation_language=lambda _t: False,
+            detect_contextual_persona=lambda _t: None,
+            _extend_toolkit=lambda _t: False,
+            check_continuous_vision_voice_trigger=lambda _t: None,
+            check_persona_voice_trigger=lambda _t: None,
+            _queue_spoken_text=lambda _t: None,
+            handle_server_interrupted=Mock(),
+            stop_local_playback=lambda: stop_calls.append(True),
+        )
+
+        class Session:
+            async def receive(self):
+                # Tour 1 : utilisateur dit "Salut", le modèle commence à répondre
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        model_turn=None,
+                        output_transcription=None,
+                        input_transcription=SimpleNamespace(text="Salut"),
+                        turn_complete=False,
+                    ),
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                )
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        model_turn=None,
+                        output_transcription=SimpleNamespace(text="Salut ! Comment ça va ?"),
+                        input_transcription=None,
+                        turn_complete=False,
+                    ),
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                )
+                # Utilisateur coupe la parole avec "Il fait quelle heure"
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=True,
+                        model_turn=None,
+                        output_transcription=None,
+                        input_transcription=None,
+                        turn_complete=False,
+                    ),
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                )
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        model_turn=None,
+                        output_transcription=None,
+                        input_transcription=SimpleNamespace(text="Il fait quelle heure"),
+                        turn_complete=False,
+                    ),
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                )
+                yield SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        model_turn=None,
+                        output_transcription=SimpleNamespace(text="Il est 5h50."),
+                        input_transcription=None,
+                        turn_complete=True,
+                    ),
+                    tool_call=None,
+                    tool_call_cancellation=None,
+                )
+                raise asyncio.CancelledError
+
+        host.session = Session()
+        with pytest.raises(asyncio.CancelledError):
+            await SessionManager._receive_audio(host)
+
+        assert stop_calls  # la lecture restante a été coupée dès la transcription
+        assert remembered == [("Il fait quelle heure", "Il est 5h50.")]
+
+    asyncio.run(scenario())
 
 
 def test_audio_router_output_device_et_detection_casque(monkeypatch):

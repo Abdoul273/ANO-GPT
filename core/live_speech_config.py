@@ -80,12 +80,13 @@ def build_realtime_input_config(
     if full_duplex_active:
         start_enum = getattr(types_module, "StartSensitivity", None)
         if start_enum is not None:
-            aad_kwargs["start_of_speech_sensitivity"] = (
-                start_enum.START_SENSITIVITY_HIGH
-                if headphones
-                else start_enum.START_SENSITIVITY_LOW
-            )
-        aad_kwargs["prefix_padding_ms"] = 120
+            # Sensibilité haute même sur haut-parleurs (WebRTC AEC3 supprime
+            # l'écho en amont) : avec LOW, le VAD serveur attendait ~500-700 ms
+            # et tronquait le début de la phrase d'interruption.
+            aad_kwargs["start_of_speech_sensitivity"] = start_enum.START_SENSITIVITY_HIGH
+        # 450 ms de pré-tampon côté serveur : conserve toujours la toute
+        # première syllabe même quand l'utilisateur coupe en plein mot.
+        aad_kwargs["prefix_padding_ms"] = 450
         handling = types_module.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
     else:
         handling = types_module.ActivityHandling.NO_INTERRUPTION
