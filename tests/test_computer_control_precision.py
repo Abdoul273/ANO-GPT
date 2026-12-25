@@ -192,3 +192,14 @@ def test_focus_window_distinguishes_antigravity_app_from_ide(monkeypatch):
     assert focused == ["address:0xide"]
     assert "ANO-GPT" in res_ide or "antigravity-ide" in res_ide
 
+
+def test_gaierror_is_treated_as_network_drop_not_code_bug():
+    import socket
+    import main as anogpt_main
+
+    err = socket.gaierror(-3, "Temporary failure in name resolution")
+    assert anogpt_main.is_connection_dropped_error(err) is True
+    assert anogpt_main.is_connection_dropped_error(TimeoutError("timeout")) is True
+    assert anogpt_main.is_connection_dropped_error(ValueError("vrai bug")) is False
+
+

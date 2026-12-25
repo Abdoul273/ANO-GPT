@@ -470,20 +470,28 @@ _DROPPED_MARKERS = (
     "keepalive ping timeout", "no close frame received", "abnormal closure",
     "connectionclosed", "going away",
     "connection reset", "broken pipe", "eof occurred",
+    "temporary failure in name resolution", "name or service not known",
+    "nodename nor servname", "getaddrinfo", "network is unreachable",
+    "no route to host", "connection refused", "connection timed out",
+    "n'a pas répondu à l'ouverture",
 )
 
 
 def is_connection_dropped_error(exc: BaseException) -> bool:
-    """Le WebSocket Live s'est fermé sans qu'on l'ait demandé.
+    """Le WebSocket Live s'est fermé ou le réseau/DNS a flanché.
 
-    Le ping de maintien expire quand la boucle a été retenue trop longtemps
-    (GIL, réseau saturé) : le serveur ferme en 1006/1011. Ce n'est pas une
-    erreur à réparer, c'est une reconnexion à faire.
+    Une perte DNS (`socket.gaierror`), un délai dépassé ou un 1006/1011 est une
+    panne réseau transitoire, jamais un bug de code à faire réparer par un agent.
     """
-    names = {type(exc).__name__, *(type(c).__name__ for c in _causes(exc))}
-    if any(n.startswith("ConnectionClosed") for n in names):
+    import socket
+
+    chain = (exc, *_causes(exc))
+    if any(isinstance(c, (ConnectionError, TimeoutError, socket.gaierror)) for c in chain):
         return True
-    text = " ".join(str(c) for c in (exc, *_causes(exc))).casefold()
+    names = {type(c).__name__ for c in chain}
+    if any(n.startswith("ConnectionClosed") or n in {"gaierror", "TimeoutError"} for n in names):
+        return True
+    text = " ".join(str(c) for c in chain).casefold()
     if re.search(r"\b(?:1001|1006|1011)\b", text) and ("closure" in text or "close" in text or "ping" in text):
         return True
     return any(m in text for m in _DROPPED_MARKERS)
@@ -2045,7 +2053,8 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
                         severity="WARNING" if dropped else "ERROR", source="gemini-live",
                         message=root_str,
                     ))
-                    traceback.print_exc()
+                    if not dropped:
+                        traceback.print_exc()
 
                 # Certains couples modèle/endpoint Live plus anciens rejettent
                 # encore ce champ. Un seul repli contrôlé évite toute boucle de
