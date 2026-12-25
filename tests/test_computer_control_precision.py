@@ -138,3 +138,57 @@ def test_tool_packs_no_useless_reconnection_on_camera_question_or_antigravity():
     assert tp.resolve("Va sur le bureau 1") == frozenset()
     assert tp.resolve("Ouvre la caméra frontale") == {"camera"}
     assert tp.resolve("Prends-moi en photo") == {"camera"}
+
+
+def test_open_app_antigravity_focuses_existing_app_and_never_launches_ide(monkeypatch):
+    """Régression session 2026-12-25 06:40 : 'Antigravity' = Antigravity App
+    (antigravity / antigravity-app), pas Antigravity IDE, et bascule sur la
+    fenêtre déjà ouverte au lieu d'en relancer une autre."""
+    import actions.open_app as oa
+
+    assert oa._APP_ALIASES["antigravity"]["Linux"] == "antigravity"
+    assert oa._APP_ALIASES["antigravity app"]["Linux"] == "antigravity"
+    assert oa._APP_ALIASES["antigravity ide"]["Linux"] == "antigravity-ide"
+
+    focused = []
+    launched = []
+    monkeypatch.setattr(oa, "_SYSTEM", "Linux")
+    monkeypatch.setattr(oa.kit, "which", lambda cmd: "/usr/bin/hyprctl" if cmd == "hyprctl" else None)
+    monkeypatch.setattr(oa, "_hyprctl_json", lambda name: [
+        {"address": "0xag1", "class": "antigravity-app", "title": "Discussion", "workspace": {"id": 1}},
+    ] if name == "clients" else {"id": 2})
+    monkeypatch.setattr(oa, "_focus_workspace", lambda ws: focused.append(("ws", ws)) or True)
+    monkeypatch.setattr(oa, "_focus_window", lambda sel: focused.append(("win", sel)) or True)
+    monkeypatch.setitem(oa._OS_LAUNCHERS, "Linux", lambda cand, instance_name=None: launched.append(cand) or True)
+
+    res = oa.open_app({"app_name": "Antigravity"})
+    assert "déjà ouvert" in res
+    assert ("ws", 1) in focused
+    assert ("win", "address:0xag1") in focused
+    assert launched == []
+
+
+def test_focus_window_distinguishes_antigravity_app_from_ide(monkeypatch):
+    focused = []
+    monkeypatch.setattr(cc, "_WAYLAND", True)
+    monkeypatch.setattr(cc, "_have", lambda cmd: cmd == "hyprctl")
+    monkeypatch.setattr(cc.time, "sleep", lambda _: None)
+    clients = [
+        {"address": "0xide", "class": "antigravity-ide", "title": "ANO-GPT", "workspace": {"id": 2}},
+        {"address": "0xapp", "class": "antigravity-app", "title": "Discussion", "workspace": {"id": 1}},
+    ]
+    active = {"address": "0xapp"}
+    monkeypatch.setattr(cc, "_hyprctl_json", lambda name: clients if name == "clients" else active)
+    monkeypatch.setattr(cc, "_hypr_dispatch", lambda *a: True)
+    monkeypatch.setattr(cc, "_hypr_focus_window", lambda sel: focused.append(sel) or True)
+
+    res = cc._focus_window("Antigravity App")
+    assert focused == ["address:0xapp"]
+    assert "Discussion" in res or "antigravity-app" in res
+
+    focused.clear()
+    active["address"] = "0xide"
+    res_ide = cc._focus_window("Antigravity IDE")
+    assert focused == ["address:0xide"]
+    assert "ANO-GPT" in res_ide or "antigravity-ide" in res_ide
+

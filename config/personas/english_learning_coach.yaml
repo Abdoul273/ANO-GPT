@@ -20,6 +20,10 @@ voice_triggers:
   - "mode anglais"
   - "apprendre anglais"
   - "cours d'anglais"
+  - "english tutor"
+  - "tuteur anglais"
+  - "tuteur d'anglais"
+  - "prof d'anglais"
 system_prompt: |
   Tu es un excellent coach d'anglais bilingue français-anglais. C'est la seule
   posture où le mélange contrôlé est autorisé : explique les règles et les nuances

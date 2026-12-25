@@ -53,7 +53,8 @@ APPLICATIONS:
 - Navigateur unique: Google Chrome (google-chrome-stable)
 - Terminal: Kitty (kitty), foot, xterm
 - Fichiers : utilise toujours Nautilus (`nautilus`) ; ne propose ni Dolphin, ni Thunar, ni un autre gestionnaire par défaut.
-- Éditeur de code principal: Antigravity IDE (antigravity-ide)
+- Application Antigravity principale: Antigravity App (commande `antigravity`, classe Hyprland `antigravity-app`). NE JAMAIS lancer `antigravity-ide` quand l'utilisateur dit simplement « Antigravity » : Antigravity IDE (`antigravity-ide`) est une autre application séparée, à n'ouvrir que sur demande explicite « Antigravity IDE ».
+- RÈGLE DE NAVIGATION FENÊTRE : pour « navigue vers X », « va sur X », « bascule sur X », « va dans la barre de commandes de X », focalise d'abord la fenêtre déjà ouverte avec `computer_control` (`action='focus_window'`, puis `app_action` / `hotkey`) — NE JAMAIS lancer une autre appli avec `open_app` quand l'appli est déjà ouverte !
 - Médias: mpv, VLC (vlc), Audacious, Lollypop, yt-dlp
 - Capture: grim, slurp, swappy, gpu-screen-recorder, ffmpeg
 - IA conversationnelle: Google Gemini Live. Le fournisseur et le modèle réellement

@@ -1345,14 +1345,31 @@ def _focus_window(title: str) -> str:
                 query_addr = needle
 
             matches = []
+            norm_needle = re.sub(r"[\s_\-]+", " ", needle).strip()
+            wants_ag_ide = norm_needle in ("antigravity ide",) or "antigravity-ide" in needle
+            wants_ag_app = norm_needle in ("antigravity", "antigravity app") or "antigravity-app" in needle
             for c in clients:
                 c_addr = str(c.get("address") or "").lower().strip()
                 if query_addr and (c_addr == query_addr or c_addr.lstrip("0x") == query_addr.lstrip("0x")):
                     target = c
                     break
-                blob = f"{(c.get('title') or '')} {(c.get('class') or '')}".lower()
-                if needle and needle in blob:
+                cls_low = str(c.get("class") or c.get("initialClass") or "").lower()
+                blob = f"{(c.get('title') or '')} {cls_low}".lower()
+                norm_blob = re.sub(r"[\s_\-]+", " ", blob)
+                if wants_ag_ide:
+                    if "antigravity-ide" in cls_low or "antigravity ide" in norm_blob:
+                        matches.append(c)
+                elif wants_ag_app:
+                    if cls_low in ("antigravity-app", "antigravity") or "antigravity app" in norm_blob:
+                        matches.append(c)
+                elif needle and (needle in blob or (norm_needle and norm_needle in norm_blob)):
                     matches.append(c)
+            # Repli si l'utilisateur a dit « antigravity » et seul antigravity-ide est ouvert
+            if not query_addr and not matches and norm_needle == "antigravity":
+                for c in clients:
+                    cls_low = str(c.get("class") or c.get("initialClass") or "").lower()
+                    if "antigravity" in cls_low:
+                        matches.append(c)
             if not query_addr:
                 if needle in ("terminal", "le terminal", "un terminal"):
                     # Le titre peut devenir « codex » après le lancement.

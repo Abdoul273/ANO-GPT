@@ -772,9 +772,12 @@ _APP_ALIASES: Dict[str, Dict[str, str]] = {
     "netflix":            {"Windows": "Netflix",                 "Darwin": "Netflix",              "Linux": "google-chrome-stable"},
     "vscode":             {"Windows": "code",                    "Darwin": "Visual Studio Code",   "Linux": "code"},
     "visual studio code": {"Windows": "code",                    "Darwin": "Visual Studio Code",   "Linux": "code"},
-    "code":               {"Windows": "code",                    "Darwin": "Visual Studio Code",   "Linux": "antigravity-ide"},
-    "antigravity":        {"Windows": "",                        "Darwin": "",                     "Linux": "antigravity-ide"},
+    "code":               {"Windows": "code",                    "Darwin": "Visual Studio Code",   "Linux": "antigravity"},
+    "antigravity":        {"Windows": "",                        "Darwin": "",                     "Linux": "antigravity"},
+    "antigravity app":    {"Windows": "",                        "Darwin": "",                     "Linux": "antigravity"},
+    "antigravity-app":    {"Windows": "",                        "Darwin": "",                     "Linux": "antigravity"},
     "antigravity ide":    {"Windows": "",                        "Darwin": "",                     "Linux": "antigravity-ide"},
+    "antigravity-ide":    {"Windows": "",                        "Darwin": "",                     "Linux": "antigravity-ide"},
     "terminal":           {"Windows": "wt",                      "Darwin": "Terminal",             "Linux": "x-terminal-emulator"},
     "cmd":                {"Windows": "cmd.exe",                 "Darwin": "Terminal",             "Linux": "bash"},
     "powershell":         {"Windows": "powershell.exe",          "Darwin": "Terminal",             "Linux": "bash"},
@@ -1272,6 +1275,67 @@ def _type_command_into(target_window: str, command: str,
     return res if res.startswith("Texte tapé") else ""
 
 
+_SINGLE_INSTANCE_REUSE_APPS = frozenset({
+    "antigravity", "antigravity app", "antigravity-app",
+    "antigravity ide", "antigravity-ide",
+    "discord", "slack", "telegram", "signal", "whatsapp", "zapzap",
+    "spotify", "obsidian", "notion", "vivaldi", "teams",
+})
+
+_NAVIGATE_INTENT_RE = re.compile(
+    r"\b(?:navigue|bascule|reviens|retourne|passe|va|aller|focus|focalise|montre)\s+(?:vers|sur|dans|a|à)\b",
+    re.IGNORECASE,
+)
+
+
+def _find_existing_window_to_focus(
+    app_name: str,
+    normalized: str,
+    ws_num: Optional[int],
+) -> Optional[dict]:
+    """Trouve une fenêtre Hyprland déjà ouverte correspondant exactement à l'app
+    demandée, en distinguant strictement Antigravity App (antigravity-app)
+    d'Antigravity IDE (antigravity-ide)."""
+    if _SYSTEM != "Linux" or not kit.which("hyprctl"):
+        return None
+    clients = _hyprctl_json("clients") or []
+    if not isinstance(clients, list) or not clients:
+        return None
+
+    raw = (app_name or "").strip().lower()
+    norm = (normalized or "").strip().lower()
+    wants_ide = "ide" in raw or norm == "antigravity-ide"
+    wants_antigravity_app = (
+        ("antigravity" in raw or norm in ("antigravity", "antigravity-app"))
+        and not wants_ide
+    )
+
+    matches = []
+    for c in clients:
+        cls = str(c.get("class") or c.get("initialClass") or "").strip().lower()
+        title = str(c.get("title") or "").strip().lower()
+        if not cls and not title:
+            continue
+        c_ws = (c.get("workspace") or {}).get("id")
+        if ws_num is not None and c_ws is not None and int(c_ws) != int(ws_num):
+            continue
+        if wants_ide:
+            if "antigravity-ide" in cls or "antigravity ide" in title:
+                matches.append(c)
+            continue
+        if wants_antigravity_app:
+            if cls in ("antigravity-app", "antigravity"):
+                matches.append(c)
+            continue
+        needles = {n for n in (raw, norm, norm.split()[0] if norm else "") if len(n) >= 3}
+        if any(n == cls or n in cls or n in title for n in needles):
+            matches.append(c)
+
+    if not matches:
+        return None
+    return matches[0]
+
+
 def _reuse_recent_window(app_name: str, normalized: str,
                          ws_num: Optional[int]) -> Optional[dict]:
     """Fenêtre de cette app que l'assistant a lancée il y a peu et qui vit
@@ -1541,6 +1605,30 @@ def open_app(parameters=None, response=None, player=None, session_memory=None) -
                 return (f"{app_name} était déjà ouvert{where}, mais la saisie de "
                         f"'{command}' a échoué (outil de clavier indisponible). "
                         f"Dis-le à l'utilisateur, ne relance pas l'application.")
+
+        # ── Si l'app est déjà ouverte (single-instance ou intention « navigue/va vers ») :
+        # basculer dessus plutôt que de relancer une autre fenêtre ou un autre binaire.
+        wants_nav = bool(description and _NAVIGATE_INTENT_RE.search(description))
+        is_single_reuse = (
+            (app_name or "").strip().lower() in _SINGLE_INSTANCE_REUSE_APPS
+            or (normalized or "").strip().lower() in _SINGLE_INSTANCE_REUSE_APPS
+        )
+        if (not command and not hidden and not instance_name
+                and (count or 1) == 1 and not wants_new
+                and (is_single_reuse or wants_nav)):
+            existing = _find_existing_window_to_focus(app_name, normalized, ws_num)
+            if existing and existing.get("address"):
+                addr = existing["address"]
+                win_ws = (existing.get("workspace") or {}).get("id")
+                if win_ws is not None:
+                    _focus_workspace(win_ws)
+                _focus_window(f"address:{addr}")
+                where = f" sur le bureau {win_ws}" if win_ws is not None else ""
+                label = existing.get("title") or existing.get("class") or app_name
+                return (
+                    f"{app_name} (« {label} ») est déjà ouvert{where} : "
+                    "focus basculé dessus sans lancer une nouvelle application."
+                )
 
         # ── Lancement d'application(s), éventuellement en N exemplaires ──
         n = max(1, min(count or 1, 5))  # garde-fou : jamais plus de 5

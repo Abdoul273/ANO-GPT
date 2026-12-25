@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional
 
 DEFAULT_WORKSPACE_ROLES: Dict[str, int] = {
     # Workspace 1 : Dev & IDE
+    "antigravity-app": 1,
     "antigravity-ide": 1,
     "antigravity": 1,
     "code": 1,
@@ -293,7 +294,11 @@ class HyprOrchestrator:
 
         if present():
             return True
-        if not kit.which("antigravity-ide") or kit.spawn(["antigravity-ide"]) is None:
+        binary = (
+            "antigravity" if kit.which("antigravity")
+            else ("antigravity-ide" if kit.which("antigravity-ide") else None)
+        )
+        if not binary or kit.spawn([binary]) is None:
             return False
         for _ in range(20):
             if present():
