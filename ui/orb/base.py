@@ -85,12 +85,13 @@ class BaseOrb(QWidget):
     """Orbe plein cadre transparent : le fond (couleur ou photo) reste visible."""
 
     # ── Réglages de cadence, surchargeables par style ───────────────────────
-    FRAME_MS = 33              # ~30 i/s au repos
-    FRAME_MS_VOICE = 40        # pendant écoute/parole : laisser le GIL à la voix
-    FRAME_MS_BATTERY = 40
-    FRAME_MS_MAX = 80
+    FRAME_MS = 42              # ~24 i/s actif : fluide sans saturer 2 cœurs
+    FRAME_MS_IDLE = 58         # ~17 i/s au repos : respiration douce
+    FRAME_MS_VOICE = 50        # ~20 i/s pendant écoute/parole : laisse le GIL à la voix
+    FRAME_MS_BATTERY = 55
+    FRAME_MS_MAX = 100
     FRAME_MS_SLEEP = 500       # caché ou en veille : battement lent seulement
-    FRAME_BUDGET = 0.40        # part max du thread Qt qu'une image peut prendre
+    FRAME_BUDGET = 0.28        # part max du thread Qt qu'une image peut prendre
     AUDIO_LAG_S = 0.8          # retard de la boucle audio qui déclenche le frein
     AUDIO_LAG_HOLD_S = 2.0
     # Rayon de l'orbe rapporté au plus petit côté du widget.
@@ -148,7 +149,8 @@ class BaseOrb(QWidget):
 
         self._interval = self.FRAME_MS
         self._anim_tmr = QTimer(self)
-        self._anim_tmr.setTimerType(Qt.TimerType.PreciseTimer)
+        # CoarseTimer évite les hrtimers noyau qui bloquent les C-states CPU.
+        self._anim_tmr.setTimerType(Qt.TimerType.CoarseTimer)
         self._anim_tmr.timeout.connect(self._tick)
         self._anim_tmr.start(self._interval)
 
@@ -334,7 +336,7 @@ class BaseOrb(QWidget):
         if self._dormant():
             return self.FRAME_MS_SLEEP
         voice = self._ws in ("listening", "speaking")
-        base = self.FRAME_MS
+        base = self.FRAME_MS_IDLE if self._ws == "idle" else self.FRAME_MS
         if self._on_battery:
             base = max(base, self.FRAME_MS_BATTERY)
         if voice:

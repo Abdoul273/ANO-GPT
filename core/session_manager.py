@@ -1118,15 +1118,46 @@ class SessionManager:
         now      = datetime.now()
         time_str = now.strftime("%A %d %B %Y — %H:%M")
         # Dynamic live system context
+        import os as _os_ctx
+        import platform as _plat_ctx
         import shutil as _sh
         _ollama_ok = bool(_sh.which("ollama"))
         _hypr_ok   = bool(_sh.which("hyprctl"))
-        _wayland   = bool(__import__("os").environ.get("WAYLAND_DISPLAY"))
+        _wayland   = bool(_os_ctx.environ.get("WAYLAND_DISPLAY"))
+        _ram_str = "inconnue"
+        try:
+            _meminfo = Path("/proc/meminfo").read_text(encoding="utf-8")
+            _mem_vals = {}
+            for _line in _meminfo.splitlines():
+                if ":" in _line:
+                    _k, _v = _line.split(":", 1)
+                    _mem_vals[_k.strip()] = int(_v.strip().split()[0])
+            _tot_kib = _mem_vals.get("MemTotal", 0)
+            _avail_kib = _mem_vals.get("MemAvailable", 0)
+            if _tot_kib > 0:
+                _tot_gib = _tot_kib / (1024 * 1024)
+                _used_gib = max(0.0, (_tot_kib - _avail_kib) / (1024 * 1024))
+                _ram_str = f"{_tot_gib:.1f} Gio totale ({_used_gib:.1f} Gio utilisée)"
+        except Exception:
+            pass
+        _disk_str = ""
+        try:
+            _du = _sh.disk_usage(Path.home())
+            _disk_str = (
+                f"Disque: {_du.total / (1024**3):.0f} Gio total, "
+                f"{_du.free / (1024**3):.1f} Gio libres\n"
+            )
+        except Exception:
+            pass
+        _cpu_threads = _os_ctx.cpu_count() or 0
+        _kernel = _plat_ctx.release()
         time_ctx = (
             f"[DATE & HEURE EN TEMPS RÉEL]\n"
             f"Maintenant: {time_str}\n"
             f"Utilise ceci pour calculer les heures exactes des rappels.\n\n"
             f"[ÉTAT SYSTÈME LIVE]\n"
+            f"Noyau: {_kernel} | Threads CPU: {_cpu_threads} | RAM: {_ram_str}\n"
+            f"{_disk_str}"
             f"Ollama local: {'actif (qwen2.5:0.5b disponible sur localhost:11434)' if _ollama_ok else 'non disponible'}\n"
             f"Hyprland: {'actif' if _hypr_ok else 'non disponible'}\n"
             f"Wayland: {'oui' if _wayland else 'non'}\n\n"

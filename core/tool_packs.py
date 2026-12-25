@@ -123,8 +123,9 @@ PACKS: Mapping[str, ToolPack] = {
         label="caméra",
         tools=frozenset({"camera_control"}),
         triggers=_triggers(
-            r"\b(camera|appareil photo|webcam|selfie|objectif)\b",
-            r"\b(prends[- ]?moi en photo|filme|filmer|enregistre une video)\b",
+            r"(?<!\bas\s)(?<!\ba\s)(?<!\best\s)(?<!\bavait\s)\b(?:ouvre|ouvrir|lance|lancer|allume|allumer|active|activer|mets|mettre|passe|utilise)\b.{0,24}\b(camera|appareil photo|webcam|objectif)\b",
+            r"\b(camera|webcam)\s+(?:frontale|arriere|du telephone|du pc)\b",
+            r"\b(selfie|prends[- ]?moi en photo|prends une photo|filme|filmer|enregistre une video)\b",
         ),
     ),
     "bureautique": ToolPack(
@@ -162,11 +163,9 @@ PACKS: Mapping[str, ToolPack] = {
         }),
         triggers=_triggers(
             r"\b(preset|mode)\s+(coding|code|devsecops)\b",
-            r"\bantigravity(?:[- ]ide)?\b",
             r"\b(git|github|commit|branche|pull request|depot|repo)\b",
             r"\b(docker|kubernetes|serveur|deploiement|deploie|pipeline|ci)\b",
             r"\b(bug|erreur|stack ?trace|traceback|compile|build|test unitaire)\b",
-            r"\b(hyprland|workspace|fenetre|moniteur|ecran secondaire)\b",
             r"\b(luminosite|volume systeme|wifi|bluetooth|veille|verrouille)\b",
             r"\b(repare|repare[- ]?toi|auto[- ]?diagnostic|scan securite|vulnerabilit)\b",
             r"\b(corrige|corriger|corrige[- ]?toi|redemarre|redemarre[- ]?toi|plante|a plante|c'etait quoi l'erreur)\b",

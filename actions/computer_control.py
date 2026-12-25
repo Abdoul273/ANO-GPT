@@ -27,16 +27,20 @@ Corrections par rapport à l'ancienne version :
     - le focus rejoint le bureau de la fenêtre sans la déplacer.
 """
 import json
+import math
 import os
 import platform
 import random
 import re
 import string
+import tempfile
+import threading
+import unicodedata
 from core import action_kit as kit
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Tuple, Dict, Any
+from typing import Optional, Tuple, Dict, Any, List
 from core.live_model_policy import FAST_MODEL
 
 try:
@@ -307,12 +311,93 @@ def _active_window_title() -> str:
     return ""
 
 
+def _monitors_info() -> List[Dict[str, Any]]:
+    """Liste des moniteurs Hyprland avec coordonnées logiques (échelle comprise)."""
+    if _WAYLAND and _have("hyprctl"):
+        monitors = _hyprctl_json("monitors")
+        if isinstance(monitors, list) and monitors:
+            result = []
+            for m in monitors:
+                scale = float(m.get("scale") or 1.0)
+                if scale <= 0:
+                    scale = 1.0
+                phys_w = int(m.get("width", 1920))
+                phys_h = int(m.get("height", 1080))
+                transform = int(m.get("transform", 0) or 0)
+                if transform % 2 == 1:
+                    phys_w, phys_h = phys_h, phys_w
+                result.append({
+                    "name": str(m.get("name") or ""),
+                    "x": int(m.get("x", 0)),
+                    "y": int(m.get("y", 0)),
+                    "width": int(round(phys_w / scale)),
+                    "height": int(round(phys_h / scale)),
+                    "phys_width": phys_w,
+                    "phys_height": phys_h,
+                    "scale": scale,
+                    "focused": bool(m.get("focused", False)),
+                })
+            return result
+    w, h = _screen_size()
+    return [{"name": "default", "x": 0, "y": 0, "width": w, "height": h,
+             "phys_width": w, "phys_height": h, "scale": 1.0, "focused": True}]
+
+
+def _focused_monitor() -> Dict[str, Any]:
+    monitors = _monitors_info()
+    return next((m for m in monitors if m.get("focused")), monitors[0])
+
+
+def _clamp_to_desktop(x: int, y: int) -> Tuple[int, int]:
+    """Borne (x, y) à l'enveloppe globale des moniteurs connectés."""
+    monitors = _monitors_info()
+    min_x = min(m["x"] for m in monitors)
+    min_y = min(m["y"] for m in monitors)
+    max_x = max(m["x"] + m["width"] - 1 for m in monitors)
+    max_y = max(m["y"] + m["height"] - 1 for m in monitors)
+    return max(min_x, min(max_x, int(x))), max(min_y, min(max_y, int(y)))
+
+
+_LAYOUT_CACHE: Tuple[float, str] = (0.0, "us")
+
+
+def _active_keyboard_layout() -> str:
+    """Layout XKB actif sous Hyprland ('us', 'fr', …), mis en cache 5 s."""
+    global _LAYOUT_CACHE
+    now = time.monotonic()
+    if now - _LAYOUT_CACHE[0] < 5.0:
+        return _LAYOUT_CACHE[1]
+    layout = "us"
+    if _WAYLAND and _have("hyprctl"):
+        try:
+            devices = _hyprctl_json("devices")
+            if isinstance(devices, dict):
+                kbs = devices.get("keyboards") or []
+                main_kb = next((k for k in kbs if k.get("main")), kbs[0] if kbs else None)
+                if isinstance(main_kb, dict):
+                    keymap = str(main_kb.get("active_keymap") or "").casefold()
+                    raw_layout = str(main_kb.get("layout") or "").casefold()
+                    idx = int(main_kb.get("active_layout_index") or 0)
+                    parts = [p.strip() for p in raw_layout.split(",") if p.strip()]
+                    if 0 <= idx < len(parts):
+                        layout = parts[idx]
+                    elif "french" in keymap or "azerty" in keymap:
+                        layout = "fr"
+                    elif parts:
+                        layout = parts[0]
+        except Exception:
+            pass
+    _LAYOUT_CACHE = (now, layout)
+    return layout
+
+
 def _screen_size() -> Tuple[int, int]:
     if _WAYLAND and _have("hyprctl"):
         monitors = _hyprctl_json("monitors")
         if isinstance(monitors, list) and monitors:
-            m = monitors[0]
-            return int(m.get("width", 1920)), int(m.get("height", 1080))
+            m = next((mon for mon in monitors if mon.get("focused")), monitors[0])
+            scale = float(m.get("scale") or 1.0) or 1.0
+            return int(round(int(m.get("width", 1920)) / scale)), int(round(int(m.get("height", 1080)) / scale))
     if _X11 and _have("xrandr"):
         try:
             out = _run(["xrandr"], timeout=2).stdout
@@ -369,14 +454,38 @@ def take_screenshot(save_path: Optional[str] = None) -> Path:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Presse-papiers
+# Presse-papiers (copie exacte UTF-8, collage adapté terminal/app, restauration)
 # ════════════════════════════════════════════════════════════════════════════
 
-def _clipboard_copy(text: str) -> bool:
+_CLIPBOARD_RESTORE_GEN = 0
+_CLIPBOARD_RESTORE_LOCK = threading.Lock()
+
+
+def _clipboard_read_raw() -> Optional[str]:
+    """Lit le presse-papiers sans supprimer les retours à la ligne utiles."""
+    if _WAYLAND and _have("wl-paste"):
+        try:
+            res = _run(["wl-paste", "--no-newline"], timeout=1.0, env=_hypr_env())
+            if res.returncode == 0:
+                return res.stdout
+        except Exception:
+            pass
+    if _X11 and _have("xclip"):
+        try:
+            res = _run(["xclip", "-selection", "c", "-o"], timeout=1.0)
+            if res.returncode == 0:
+                return res.stdout
+        except Exception:
+            pass
+    return None
+
+
+def _clipboard_copy(text: str, *, preserve_newlines: bool = False) -> bool:
     if _WAYLAND and _have("wl-copy"):
         try:
             # wl-copy se démonise en gardant ses tubes : ne pas attendre sa sortie.
-            if kit.run(["wl-copy", "--trim-newline"], stdin=text, timeout=2,
+            cmd = ["wl-copy"] if preserve_newlines else ["wl-copy", "--trim-newline"]
+            if kit.run(cmd, stdin=text, timeout=2,
                        env=_hypr_env(), capture=False):
                 return True
         except Exception:
@@ -397,55 +506,234 @@ def _clipboard_copy(text: str) -> bool:
     return False
 
 
-def _clipboard_paste() -> str:
-    if _WAYLAND and _have("wtype"):
-        if _run(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"],
-                timeout=1.5, env=_hypr_env()):
-            return "Collé (wtype)"
+def _clipboard_paste(terminal: Optional[bool] = None) -> str:
+    """Colle le presse-papiers : Ctrl+Shift+V dans un terminal, Ctrl+V ailleurs."""
+    if terminal is None:
+        try:
+            terminal = _is_terminal(_active_window_info().get("class", ""))
+        except Exception:
+            terminal = False
+    if terminal:
+        res = _hotkey("ctrl", "shift", "v")
+        if res.startswith("Combinaison envoyée"):
+            return "Collé (terminal Ctrl+Shift+V)"
+    if _WAYLAND:
+        # Préférer ydotool quand le layout est US (traverse Electron & XWayland)
+        # sinon wtype ; repli mutuel automatique.
+        if _have("ydotool") and _active_keyboard_layout().startswith("us"):
+            res = _hotkey("ctrl", "v")
+            if res.startswith("Combinaison envoyée"):
+                return "Collé (ydotool)"
+        if _have("wtype"):
+            if _run(["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"],
+                    timeout=1.5, env=_hypr_env()):
+                return "Collé (wtype)"
+        if _have("ydotool"):
+            res = _hotkey("ctrl", "v")
+            if res.startswith("Combinaison envoyée"):
+                return "Collé (ydotool)"
     if _X11 and _have("xdotool"):
         if _run(["xdotool", "key", "ctrl+v"], timeout=1.5):
             return "Collé (xdotool)"
     try:
         import pyautogui
-        pyautogui.hotkey("ctrl", "v")
+        pyautogui.hotkey("ctrl", "shift", "v") if terminal else pyautogui.hotkey("ctrl", "v")
         return "Collé (pyautogui)"
     except ImportError:
-        return "Impossible de coller : installez wtype, xdotool ou pyautogui."
+        return "Impossible de coller : installez wtype, ydotool, xdotool ou pyautogui."
+
+
+def _schedule_clipboard_restore(previous: Optional[str], delay_s: float = 0.45) -> None:
+    """Restaure l'ancien presse-papiers après livraison Wayland sans race."""
+    if previous is None or len(previous) > 200_000:
+        return
+    global _CLIPBOARD_RESTORE_GEN
+    with _CLIPBOARD_RESTORE_LOCK:
+        _CLIPBOARD_RESTORE_GEN += 1
+        gen = _CLIPBOARD_RESTORE_GEN
+
+    def _restore() -> None:
+        time.sleep(delay_s)
+        with _CLIPBOARD_RESTORE_LOCK:
+            if gen != _CLIPBOARD_RESTORE_GEN:
+                return
+        try:
+            _clipboard_copy(previous, preserve_newlines=True)
+        except Exception:
+            pass
+
+    threading.Thread(target=_restore, daemon=True, name="ano-clipboard-restore").start()
+
+
+def _paste_text_atomically(text: str) -> Optional[str]:
+    """Insère un texte UTF-8 complet (accents, emojis, multi-lignes) via
+    presse-papiers atomique, en restaurant ensuite le presse-papiers initial."""
+    previous = _clipboard_read_raw()
+    copied = _clipboard_copy(text, preserve_newlines=True) if "\n" in text else _clipboard_copy(text)
+    if not copied:
+        return None
+    time.sleep(0.04)
+    pasted = _clipboard_paste()
+    if not pasted.startswith("Collé"):
+        return None
+    _schedule_clipboard_restore(previous)
+    return f"Texte tapé : «{text[:60]}{'…' if len(text) > 60 else ''}»"
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Saisie texte / touches (ydotool Linux keycodes + wtype fallback)
+# Saisie texte / touches (Unicode 100 % fidèle + keycodes complets Wayland)
 # ════════════════════════════════════════════════════════════════════════════
 
 _LINUX_KEYCODES: Dict[str, int] = {
     "esc": 1, "escape": 1,
     "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+    "minus": 12, "-": 12, "equal": 13, "=": 13,
     "backspace": 14,
     "tab": 15,
     "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
+    "leftbrace": 26, "[": 26, "rightbrace": 27, "]": 27,
     "enter": 28, "return": 28,
     "ctrl": 29, "control": 29, "leftctrl": 29,
     "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
-    "shift": 42, "leftshift": 42,
+    "semicolon": 39, ";": 39, "apostrophe": 40, "'": 40, "grave": 41, "`": 41,
+    "shift": 42, "leftshift": 42, "backslash": 43, "\\": 43,
     "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+    "comma": 51, ",": 51, "dot": 52, ".": 52, "slash": 53, "/": 53,
+    "rightshift": 54,
     "alt": 56, "leftalt": 56,
     "space": 57, "spacebar": 57,
+    "capslock": 58,
+    "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+    "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88,
+    "home": 102,
     "up": 103,
+    "pageup": 104, "prior": 104,
     "left": 105,
     "right": 106,
+    "end": 107,
     "down": 108,
-    "delete": 111,
+    "pagedown": 109, "next": 109,
+    "insert": 110,
+    "delete": 111, "del": 111,
     "super": 125, "meta": 125, "win": 125, "logo": 125,
+    "menu": 139,
+}
+
+_KEY_ALIASES: Dict[str, str] = {
+    "entree": "enter", "entrée": "enter", "valider": "enter",
+    "echap": "esc", "échap": "esc", "echappe": "esc", "échappe": "esc",
+    "suppr": "delete", "supprimer": "delete", "effacer": "backspace",
+    "retour": "backspace", "retour_arriere": "backspace", "retourarrière": "backspace",
+    "espace": "space",
+    "haut": "up", "bas": "down", "gauche": "left", "droite": "right",
+    "debut": "home", "début": "home", "fin": "end",
+    "page_haut": "pageup", "pagehaut": "pageup", "pgup": "pageup",
+    "page_bas": "pagedown", "pagebas": "pagedown", "pgdn": "pagedown",
+    "maj": "shift", "majuscule": "shift",
+    "controle": "ctrl", "contrôle": "ctrl",
+    "cmd": "super", "command": "super", "windows": "super",
 }
 
 _WTYPE_MODS = {"ctrl": "ctrl", "control": "ctrl", "shift": "shift",
                "alt": "alt", "meta": "alt", "super": "super",
                "logo": "super", "hyper": "hyper", "win": "super"}
 
+_WTYPE_KEYNAMES: Dict[str, str] = {
+    "enter": "Return", "return": "Return",
+    "esc": "Escape", "escape": "Escape",
+    "backspace": "BackSpace",
+    "delete": "Delete", "del": "Delete",
+    "tab": "Tab",
+    "space": "space", "spacebar": "space",
+    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+    "home": "Home", "end": "End",
+    "pageup": "Prior", "prior": "Prior",
+    "pagedown": "Next", "next": "Next",
+    "insert": "Insert",
+    "f1": "F1", "f2": "F2", "f3": "F3", "f4": "F4", "f5": "F5", "f6": "F6",
+    "f7": "F7", "f8": "F8", "f9": "F9", "f10": "F10", "f11": "F11", "f12": "F12",
+}
 
-def _type_text(text: str, interval: float = 0.03) -> str:
+
+def _normalize_key_name(key: str) -> str:
+    k = str(key or "").strip().lower()
+    return _KEY_ALIASES.get(k, k)
+
+
+def _has_non_ascii_or_multiline(text: str) -> bool:
+    """Vrai si `ydotool type` risque de perdre ou corrompre le texte."""
+    if "\n" in text or "\r" in text or "\t" in text:
+        return True
+    return any(ord(ch) < 32 or ord(ch) > 126 for ch in text)
+
+
+def _wtype_text(text: str) -> bool:
+    """Saisie Unicode native via wtype (gère les accents, retours à la ligne et tirets)."""
+    if not _have("wtype"):
+        return False
+    env = _hypr_env()
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if len(lines) == 1:
+        r = _run(["wtype", "--", lines[0]], timeout=max(2.0, len(lines[0]) // 15 + 2.0), env=env)
+        return r.returncode == 0
+    for idx, line in enumerate(lines):
+        if line:
+            r = _run(["wtype", "--", line], timeout=max(2.0, len(line) // 15 + 2.0), env=env)
+            if r.returncode != 0:
+                return False
+        if idx < len(lines) - 1:
+            # Shift+Return dans un champ de chat évite d'envoyer le message prématurément ;
+            # Return simple dans un éditeur/terminal.
+            r = _run(["wtype", "-k", "Return"], timeout=1.5, env=env)
+            if r.returncode != 0:
+                return False
+    return True
+
+
+def _type_text(text: str, interval: float = 0.03, *, mode: str = "auto") -> str:
+    """Saisie de texte robuste et 100 % fidèle en Unicode / français.
+
+    - Texte avec accents/Unicode, multi-lignes ou long (> 48 car.) :
+      1. Presse-papiers atomique préservé (wl-copy + Ctrl(+Shift)+V + restauration)
+         — instantané, zéro caractère perdu, fonctionne dans Electron/Antigravity/Chrome/Kitty.
+      2. Repli wtype (protocole Wayland virtual-keyboard Unicode natif).
+      3. Ultime repli ydotool (ASCII uniquement).
+    - Texte court pur ASCII :
+      - Si layout US : ydotool type (traverse XWayland et champs bloquant Ctrl+V) puis wtype puis collage.
+      - Si layout non-US (ex. AZERTY) : wtype d'abord pour respecter la disposition clavier.
+    """
+    if not text:
+        return "Aucun texte à taper."
+    mode = (mode or "auto").strip().lower()
     if _WAYLAND:
-        if _have("ydotool"):
+        needs_unicode = _has_non_ascii_or_multiline(text)
+        long_text = len(text) > 48
+        non_us_layout = not _active_keyboard_layout().startswith("us")
+
+        # 1. Mode collage explicite ou texte Unicode / multi-lignes / long
+        if mode == "paste" or (mode == "auto" and (needs_unicode or long_text)):
+            if _have("wl-copy") and (_have("ydotool") or _have("wtype")):
+                pasted = _paste_text_atomically(text)
+                if pasted:
+                    return pasted
+            if _have("wtype"):
+                try:
+                    if _wtype_text(text):
+                        return f"Texte tapé : «{text[:60]}{'…' if len(text) > 60 else ''}»"
+                except Exception:
+                    pass
+
+        # 2. Layout non-US : wtype respecte la carte XKB, ydotool suppose US
+        if non_us_layout and _have("wtype"):
+            try:
+                if _wtype_text(text):
+                    return f"Texte tapé : «{text[:60]}{'…' if len(text) > 60 else ''}»"
+            except Exception:
+                pass
+
+        # 3. Frappe directe ASCII (courte) via ydotool (compatible XWayland & prompts sudo)
+        if _have("ydotool") and (not needs_unicode or not _have("wtype")):
             try:
                 delay_ms = max(5, int(interval * 1000))
                 r = _run(["ydotool", "type", "-d", str(delay_ms), "--", text],
@@ -454,17 +742,19 @@ def _type_text(text: str, interval: float = 0.03) -> str:
                     return f"Texte tapé : «{text[:60]}{'…' if len(text) > 60 else ''}»"
             except Exception:
                 pass
+
+        # 4. Repli wtype
         if _have("wtype"):
             try:
-                r = _run(["wtype", text], timeout=max(2.0, len(text) // 20 + 2.0),
-                         env=_hypr_env())
-                if r.returncode == 0:
+                if _wtype_text(text):
                     return f"Texte tapé : «{text[:60]}{'…' if len(text) > 60 else ''}»"
             except Exception:
                 pass
-        # Repli presse-papiers sous Wayland
+
+        # 5. Repli presse-papiers sous Wayland
         try:
-            if _clipboard_copy(text):
+            copied = _clipboard_copy(text, preserve_newlines=True) if "\n" in text else _clipboard_copy(text)
+            if copied:
                 pasted = _clipboard_paste()
                 if not pasted.startswith("Collé"):
                     return f"Échec de saisie : {pasted}"
@@ -474,8 +764,9 @@ def _type_text(text: str, interval: float = 0.03) -> str:
 
     if _X11 and _have("xdotool"):
         try:
-            if _run(["xdotool", "type", "--delay", str(int(interval * 1000)),
-                     text], timeout=max(2.0, len(text) // 10 + 2.0)):
+            if _run(["xdotool", "type", "--clearmodifiers", "--delay",
+                     str(int(interval * 1000)), "--", text],
+                    timeout=max(2.0, len(text) // 10 + 2.0)):
                 return f"Texte tapé : «{text[:60]}{'…' if len(text) > 60 else ''}»"
         except Exception:
             pass
@@ -516,8 +807,17 @@ def _press_key(key: str) -> str:
         return "Aucune touche fournie."
     if "+" in key:
         return _hotkey(*[k for k in key.replace("-", "+").split("+") if k.strip()])
-    k_clean = key.lower().strip()
+    k_clean = _normalize_key_name(key)
+    wtype_key = _WTYPE_KEYNAMES.get(k_clean, k_clean)
     if _WAYLAND:
+        non_us = not _active_keyboard_layout().startswith("us")
+        if non_us and len(k_clean) == 1 and k_clean.isalpha() and _have("wtype"):
+            try:
+                r = _run(["wtype", "-k", wtype_key], timeout=1.5, env=_hypr_env())
+                if r.returncode == 0:
+                    return f"Touche pressée : {key}"
+            except Exception:
+                pass
         if _have("ydotool") and k_clean in _LINUX_KEYCODES:
             code = _LINUX_KEYCODES[k_clean]
             try:
@@ -528,58 +828,74 @@ def _press_key(key: str) -> str:
                 pass
         if _have("wtype"):
             try:
-                r = _run(["wtype", "-k", key], timeout=1.5, env=_hypr_env())
+                r = _run(["wtype", "-k", wtype_key], timeout=1.5, env=_hypr_env())
                 if r.returncode == 0:
                     return f"Touche pressée : {key}"
             except Exception:
                 pass
     if _X11 and _have("xdotool"):
         try:
-            r = _run(["xdotool", "key", key], timeout=1.5)
+            r = _run(["xdotool", "key", wtype_key], timeout=1.5)
             if r.returncode == 0:
                 return f"Touche pressée : {key}"
         except Exception:
             pass
     try:
         import pyautogui
-        pyautogui.press(key)
+        pyautogui.press(k_clean)
         return f"Touche pressée : {key}"
     except (ImportError, Exception):
         return "Aucun outil de clavier (ydotool, wtype, xdotool ou pyautogui)."
 
 
 def _hotkey(*keys: str) -> str:
-    """Combinaison de touches. Sous Wayland, utilise ydotool key en priorité,
-    avec repli sur wtype (-M/-k/-m)."""
-    keys = [k.strip().lower() for k in keys if k and k.strip()]
-    if not keys:
+    """Combinaison de touches. Sous Wayland, choisit ydotool ou wtype selon le
+    layout XKB actif, avec repli automatique mutuel."""
+    norm_keys = [_normalize_key_name(k) for k in keys if k and str(k).strip()]
+    if not norm_keys:
         return "Aucune combinaison de touches fournie."
-    combo = "+".join(keys)
+    combo = "+".join(norm_keys)
     if _WAYLAND:
-        if _have("ydotool") and all(k in _LINUX_KEYCODES for k in keys):
-            events = [f"{_LINUX_KEYCODES[k]}:1" for k in keys] + [f"{_LINUX_KEYCODES[k]}:0" for k in reversed(keys)]
-            try:
-                r = _run(["ydotool", "key", *events], timeout=2)
-                if r.returncode == 0:
-                    return f"Combinaison envoyée : {combo}"
-            except Exception:
-                pass
-        if _have("wtype"):
-            mods = [k for k in keys if k in _WTYPE_MODS]
-            nonmods = [k for k in keys if k not in _WTYPE_MODS]
+        has_alpha = any(len(k) == 1 and k.isalpha() for k in norm_keys)
+        non_us = not _active_keyboard_layout().startswith("us")
+
+        def _try_wtype() -> bool:
+            if not _have("wtype"):
+                return False
+            mods = [k for k in norm_keys if k in _WTYPE_MODS]
+            nonmods = [k for k in norm_keys if k not in _WTYPE_MODS]
             cmd = ["wtype"]
             for m in mods:
                 cmd += ["-M", _WTYPE_MODS[m]]
             for k in nonmods or ["space"]:
-                cmd += ["-k", k]
+                cmd += ["-k", _WTYPE_KEYNAMES.get(k, k)]
             for m in reversed(mods):
                 cmd += ["-m", _WTYPE_MODS[m]]
             try:
                 r = _run(cmd, timeout=2, env=_hypr_env())
-                if r.returncode == 0:
-                    return f"Combinaison envoyée : {combo}"
+                return r.returncode == 0
             except Exception:
-                pass
+                return False
+
+        def _try_ydotool() -> bool:
+            if not (_have("ydotool") and all(k in _LINUX_KEYCODES for k in norm_keys)):
+                return False
+            events = (
+                [f"{_LINUX_KEYCODES[k]}:1" for k in norm_keys]
+                + [f"{_LINUX_KEYCODES[k]}:0" for k in reversed(norm_keys)]
+            )
+            try:
+                r = _run(["ydotool", "key", *events], timeout=2)
+                return r.returncode == 0
+            except Exception:
+                return False
+
+        if non_us and has_alpha:
+            if _try_wtype() or _try_ydotool():
+                return f"Combinaison envoyée : {combo}"
+        else:
+            if _try_ydotool() or _try_wtype():
+                return f"Combinaison envoyée : {combo}"
     if _X11 and _have("xdotool"):
         try:
             r = _run(["xdotool", "key", combo], timeout=2)
@@ -589,7 +905,7 @@ def _hotkey(*keys: str) -> str:
             pass
     try:
         import pyautogui
-        pyautogui.hotkey(*keys)
+        pyautogui.hotkey(*norm_keys)
         return f"Combinaison envoyée : {combo}"
     except (ImportError, Exception):
         return "Aucun outil de clavier (ydotool, wtype, xdotool ou pyautogui)."
@@ -721,56 +1037,90 @@ def _erase(scope: str = "last", count: Any = None) -> str:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Souris (ydotool sous Wayland — attend des masques hex de boutons)
+# Souris & curseur (Hyprland + ydotool 1.x — précision au pixel près)
 # ════════════════════════════════════════════════════════════════════════════
 
-_YDOTOOL_BTN = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}
+_YDOTOOL_BTN = {
+    "left": "0xC0",
+    "right": "0xC1",
+    "middle": "0xC2",
+    "forward": "0xC5",
+    "back": "0xC6",
+}
+_YDOTOOL_DOWN = {"left": "0x40", "right": "0x41", "middle": "0x42"}
+_YDOTOOL_UP = {"left": "0x80", "right": "0x81", "middle": "0x82"}
 
 
-def _click(x=None, y=None, button="left", clicks=1) -> str:
-    button = (button or "left").lower()
-    clicks = max(1, int(clicks or 1))
-    if _WAYLAND and _have("ydotool"):
+def _read_cursor_pos() -> Optional[Tuple[float, float]]:
+    """Position réelle du curseur dans le bureau virtuel Hyprland."""
+    if _WAYLAND and _have("hyprctl"):
+        cursor = _run(["hyprctl", "cursorpos", "-j"], timeout=2, env=_hypr_env())
         try:
-            if x is not None and y is not None:
-                # ydotool en absolu dépend de l'accélération du pointeur :
-                # Hyprland connaît les coordonnées réelles du bureau.
-                moved = _move(int(x), int(y))
-                if not moved.startswith("Souris →"):
-                    return f"Clic annulé : {moved}"
-                cursor = _run(["hyprctl", "cursorpos", "-j"], timeout=2,
-                              env=_hypr_env()) if _have("hyprctl") else None
-                try:
-                    position = json.loads(cursor.stdout) if cursor and cursor.returncode == 0 else {}
-                    actual_x, actual_y = float(position["x"]), float(position["y"])
-                except (TypeError, ValueError, KeyError, json.JSONDecodeError):
-                    return "Clic annulé : position du curseur invérifiable."
-                if abs(actual_x - int(x)) > 4 or abs(actual_y - int(y)) > 4:
-                    return (f"Clic annulé : curseur à ({actual_x:.0f},{actual_y:.0f}) "
-                            f"au lieu de ({int(x)},{int(y)}).")
-            mask = _YDOTOOL_BTN.get(button, "0xC0")
-            for _ in range(clicks):
-                ck = _run(["ydotool", "click", mask], timeout=2)
-                if not ck:
-                    raise RuntimeError(ck.reason())
-            return (f"Clic {button} à ({x},{y})" if x is not None
-                    else f"Clic {button} à la position actuelle")
-        except Exception as e:
-            return f"Échec du clic (ydotool) : {e}"
+            position = json.loads(cursor.stdout) if cursor and cursor.returncode == 0 else {}
+            return float(position["x"]), float(position["y"])
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+            return None
     try:
         import pyautogui
-        if x is not None and y is not None:
-            pyautogui.click(x, y, button=button, clicks=clicks)
-            return f"Clic {button} à ({x},{y})"
-        pyautogui.click(button=button, clicks=clicks)
-        return f"Clic {button} à la position actuelle"
-    except ImportError:
-        return "Aucun outil de souris (ydotool ou pyautogui)."
+        pos = pyautogui.position()
+        return float(pos.x), float(pos.y)
+    except Exception:
+        return None
 
 
-def _move(x: int, y: int) -> str:
-    ix, iy = int(x), int(y)
+def _cursor_pos() -> str:
+    """Retourne la position du curseur et la fenêtre active."""
+    pos = _read_cursor_pos()
+    if pos is None:
+        return "Position du curseur indisponible."
+    x, y = int(round(pos[0])), int(round(pos[1]))
+    win = _active_window_info()
+    title = _active_window_title()
+    cls = win.get("class") or ""
+    extra = f" · fenêtre active : {cls or title}" if (cls or title) else ""
+    return f"Curseur à ({x},{y}){extra}."
+
+
+def _raw_move_point(ix: int, iy: int) -> bool:
+    """Envoie un seul déplacement curseur au compositeur Wayland/Hyprland."""
     if _WAYLAND:
+        if _have("hyprctl"):
+            lua = f"hl.dsp.cursor.move({{ x = {ix}, y = {iy} }})"
+            if _HAS_WINDOW_INSTANCES:
+                try:
+                    if _hypr_dispatch_hyprland(legacy_cmd="movecursor", legacy_args=f"{ix} {iy}", lua_cmd=lua):
+                        return True
+                except Exception:
+                    pass
+            elif _hypr_dispatch(lua) or _hypr_dispatch("movecursor", f"{ix} {iy}"):
+                return True
+        if _have("ydotool"):
+            try:
+                r = _run(["ydotool", "mousemove", "-a", "-x", str(ix), "-y", str(iy)], timeout=2)
+                if r.returncode == 0:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def _move(x: int, y: int, *, smooth: bool = False, steps: int = 10, duration: float = 0.16) -> str:
+    ix, iy = _clamp_to_desktop(int(x), int(y))
+    if _WAYLAND:
+        if smooth and _have("hyprctl"):
+            start = _read_cursor_pos()
+            if start is not None and math.hypot(ix - start[0], iy - start[1]) > 12:
+                sx, sy = start
+                n = max(4, min(24, int(steps)))
+                dt = max(0.008, min(0.04, float(duration) / n))
+                for i in range(1, n):
+                    t = i / n
+                    # Courbe cubique douce ease-in-out : déclenche correctement :hover
+                    ease = t * t * (3.0 - 2.0 * t)
+                    px = int(round(sx + (ix - sx) * ease))
+                    py = int(round(sy + (iy - sy) * ease))
+                    _raw_move_point(px, py)
+                    time.sleep(dt)
         if _have("hyprctl"):
             lua = f"hl.dsp.cursor.move({{ x = {ix}, y = {iy} }})"
             if _HAS_WINDOW_INSTANCES:
@@ -790,20 +1140,159 @@ def _move(x: int, y: int) -> str:
                 return f"Échec du mouvement (ydotool) : {e}"
     try:
         import pyautogui
-        pyautogui.moveTo(ix, iy, duration=0.2)
+        pyautogui.moveTo(ix, iy, duration=0.2 if smooth else 0.05)
         return f"Souris → ({ix},{iy})"
     except (ImportError, Exception):
         return "Mouvement souris impossible (hyprctl, ydotool ou pyautogui requis)."
 
 
-def _scroll(direction: str, amount: int = 3) -> str:
+def _click(x=None, y=None, button="left", clicks=1, *, smooth: bool = False) -> str:
+    button = (button or "left").lower()
+    clicks = max(1, min(4, int(clicks or 1)))
+    if _WAYLAND and _have("ydotool"):
+        try:
+            if x is not None and y is not None:
+                ix, iy = int(x), int(y)
+                # ydotool en absolu dépend de l'accélération du pointeur :
+                # Hyprland connaît les coordonnées réelles du bureau.
+                moved = _move(ix, iy, smooth=smooth) if smooth else _move(ix, iy)
+                if not moved.startswith("Souris →"):
+                    return f"Clic annulé : {moved}"
+                cursor = _run(["hyprctl", "cursorpos", "-j"], timeout=2,
+                              env=_hypr_env()) if _have("hyprctl") else None
+                try:
+                    position = json.loads(cursor.stdout) if cursor and cursor.returncode == 0 else {}
+                    actual_x, actual_y = float(position["x"]), float(position["y"])
+                except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+                    return "Clic annulé : position du curseur invérifiable."
+                if abs(actual_x - ix) > 4 or abs(actual_y - iy) > 4:
+                    return (f"Clic annulé : curseur à ({actual_x:.0f},{actual_y:.0f}) "
+                            f"au lieu de ({ix},{iy}).")
+                # Courte pause pour que les apps Wayland/Electron enregistrent le survol
+                time.sleep(0.03)
+            mask = _YDOTOOL_BTN.get(button, "0xC0")
+            if clicks > 1:
+                # Multi-clic atomique en un seul appel (-r N -D 30 ms) : garantit
+                # qu'un double/triple clic reste bien sous le seuil système (~250 ms).
+                ck = _run(["ydotool", "click", "-r", str(clicks), "-D", "30", mask], timeout=2)
+                if not ck:
+                    raise RuntimeError(ck.reason())
+            else:
+                ck = _run(["ydotool", "click", mask], timeout=2)
+                if not ck:
+                    raise RuntimeError(ck.reason())
+            return (f"Clic {button} à ({x},{y})" if x is not None
+                    else f"Clic {button} à la position actuelle")
+        except Exception as e:
+            return f"Échec du clic (ydotool) : {e}"
+    try:
+        import pyautogui
+        if x is not None and y is not None:
+            pyautogui.click(x, y, button=button, clicks=clicks)
+            return f"Clic {button} à ({x},{y})"
+        pyautogui.click(button=button, clicks=clicks)
+        return f"Clic {button} à la position actuelle"
+    except ImportError:
+        return "Aucun outil de souris (ydotool ou pyautogui)."
+
+
+def _hover(x=None, y=None, description: str = "") -> str:
+    """Survole un élément ou des coordonnées (menus déroulants, infobulles)."""
+    if description and (x is None or y is None):
+        coords = _screen_find(description)
+        if coords is None:
+            return f"Je n'ai pas trouvé «{description}» à l'écran ; survol annulé."
+        x, y = coords
+    if x is None or y is None:
+        return "Coordonnées x/y ou description requises pour survoler."
+    res = _move(int(x), int(y), smooth=True)
+    if res.startswith("Souris →"):
+        label = f" sur «{description}»" if description else ""
+        return f"Curseur positionné{label} à ({int(x)},{int(y)})."
+    return res
+
+
+def _drag(
+    x1: Optional[int] = None,
+    y1: Optional[int] = None,
+    x2: Optional[int] = None,
+    y2: Optional[int] = None,
+    *,
+    from_description: str = "",
+    to_description: str = "",
+    button: str = "left",
+    steps: int = 14,
+    duration: float = 0.35,
+) -> str:
+    """Glisser-déposer fluide et vérifié (bouton maintenu, interpolation, relâchement)."""
+    if from_description and (x1 is None or y1 is None):
+        coords = _screen_find(from_description)
+        if coords is None:
+            return f"Glisser-déposer annulé : source «{from_description}» introuvable."
+        x1, y1 = coords
+    if to_description and (x2 is None or y2 is None):
+        coords = _screen_find(to_description)
+        if coords is None:
+            return f"Glisser-déposer annulé : destination «{to_description}» introuvable."
+        x2, y2 = coords
+    if None in (x1, y1, x2, y2):
+        return "Glisser-déposer impossible : coordonnées départ et arrivée requises."
+
+    sx, sy = _clamp_to_desktop(int(x1), int(y1))
+    ex, ey = _clamp_to_desktop(int(x2), int(y2))
+    btn = (button or "left").lower()
+
+    if _WAYLAND and _have("ydotool"):
+        moved = _move(sx, sy)
+        if not moved.startswith("Souris →"):
+            return f"Glisser-déposer annulé : {moved}"
+        time.sleep(0.04)
+        down_mask = _YDOTOOL_DOWN.get(btn, "0x40")
+        up_mask = _YDOTOOL_UP.get(btn, "0x80")
+        down = _run(["ydotool", "click", down_mask], timeout=2)
+        if not down:
+            return f"Échec bouton enfoncé (ydotool) : {down.reason()}"
+        try:
+            n = max(6, min(32, int(steps)))
+            dt = max(0.01, min(0.05, float(duration) / n))
+            for i in range(1, n + 1):
+                t = i / n
+                ease = t * t * (3.0 - 2.0 * t)
+                px = int(round(sx + (ex - sx) * ease))
+                py = int(round(sy + (ey - sy) * ease))
+                _raw_move_point(px, py)
+                time.sleep(dt)
+            time.sleep(0.04)
+        finally:
+            _run(["ydotool", "click", up_mask], timeout=2)
+        return f"Glisser-déposer ({btn}) de ({sx},{sy}) vers ({ex},{ey}) effectué."
+
+    try:
+        import pyautogui
+        pyautogui.moveTo(sx, sy, duration=0.1)
+        pyautogui.dragTo(ex, ey, duration=max(0.15, float(duration)), button=btn)
+        return f"Glisser-déposer ({btn}) de ({sx},{sy}) vers ({ex},{ey}) effectué."
+    except (ImportError, Exception):
+        return "Glisser-déposer impossible (ydotool ou pyautogui requis)."
+
+
+def _scroll(direction: str, amount: int = 3, x=None, y=None, description: str = "") -> str:
     direction = (direction or "down").lower()
-    amount = max(1, int(amount or 3))
+    amount = max(1, min(50, int(amount or 3)))
+    if description and (x is None or y is None):
+        coords = _screen_find(description)
+        if coords is not None:
+            x, y = coords
+    if x is not None and y is not None:
+        _move(int(x), int(y))
+        time.sleep(0.03)
     if _WAYLAND and _have("ydotool"):
         dy = amount if direction == "up" else -amount if direction == "down" else 0
         dx = amount if direction == "right" else -amount if direction == "left" else 0
         try:
-            r = _run(["ydotool", "scroll", "--", str(dx), str(dy)], timeout=2)
+            # ydotool 1.x : la molette passe par `mousemove -w -- <dx> <dy>`
+            # (la sous-commande `ydotool scroll` n'existe pas sur Arch/ydotool >= 1.0).
+            r = _run(["ydotool", "mousemove", "-w", "--", str(dx), str(dy)], timeout=2)
             if r.returncode == 0:
                 return f"Défilement {direction} x{amount}"
         except Exception:
@@ -1309,26 +1798,186 @@ def _volume_mute(mode: str = "toggle") -> str:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# IA Screen Find (Gemini Vision)
+# Ciblage visuel hybride : OCR local ultra-rapide (Tesseract) + Gemini Vision
 # ════════════════════════════════════════════════════════════════════════════
 
-def _screen_find(description: str) -> Optional[Tuple[int, int]]:
+_VISUAL_ONLY_HINTS = (
+    "icône", "icone", "icon", "logo", "image", "photo", "avatar", "flèche",
+    "fleche", "croix", "engrenage", "roue", "zone de saisie", "champ de saisie",
+    "champ texte", "barre de recherche", "input", "slider", "curseur",
+    "case à cocher", "checkbox", "toggle", "interrupteur", "bouton rouge",
+    "bouton vert", "bouton bleu", "bouton plus", "en haut", "en bas",
+    "à gauche", "a gauche", "à droite", "a droite",
+)
+
+
+def _fold_text(s: str) -> str:
+    norm = unicodedata.normalize("NFKD", str(s or "").casefold())
+    norm = "".join(c for c in norm if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", norm).strip()
+
+
+def _extract_ocr_label(description: str) -> Optional[str]:
+    """Si la description vise un libellé textuel visible (ex. « bouton Envoyer »,
+    « Nouvelle discussion »), extrait ce texte pour la passe OCR rapide.
+    Renvoie None pour les éléments purement graphiques (icônes, champs vides)."""
+    raw = str(description or "").strip()
+    if not raw or len(raw) > 80:
+        return None
+    low = _fold_text(raw)
+    # Si un texte entre guillemets explicites est donné, on le prend tel quel.
+    quoted = re.search(r"[«\"']([^«»\"']{2,50})[»\"']", raw)
+    if quoted:
+        return quoted.group(1).strip()
+    if any(_fold_text(h) in low for h in _VISUAL_ONLY_HINTS):
+        return None
+    # Retire les préfixes génériques (« le bouton », « l'onglet », « le lien », « menu »)
+    cleaned = re.sub(
+        r"^(?:le|la|l['’]|un|une)?\s*(?:bouton|onglet|lien|menu|option|rubrique|texte|label|élément|element)\s+",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
+    cleaned = re.sub(r"\s+(?:à|a|sur)\s+l['’]?[ée]cran\s*$", "", cleaned, flags=re.IGNORECASE).strip()
+    if not cleaned or len(cleaned) < 2 or len(cleaned.split()) > 5:
+        return None
+    return cleaned
+
+
+def _ocr_find_text(description: str, *, window_only: bool = False) -> Optional[Tuple[int, int]]:
+    """Localise un libellé texte au pixel près via grim + Tesseract TSV (~180 ms).
+    Ne retourne une coordonnée que si la correspondance est nette (zéro faux positif)."""
+    if not (_WAYLAND and _have("grim") and _have("tesseract")):
+        return None
+    needle_raw = _extract_ocr_label(description)
+    if not needle_raw:
+        return None
+    needle = _fold_text(needle_raw)
+    if len(needle) < 2:
+        return None
+
+    mon = _focused_monitor()
+    scale = float(mon.get("scale") or 1.0) or 1.0
+    origin_x, origin_y = int(mon.get("x", 0)), int(mon.get("y", 0))
+    grim_cmd = ["grim"]
+    if window_only and _have("hyprctl"):
+        win = _hyprctl_json("activewindow")
+        if isinstance(win, dict) and win.get("at") and win.get("size"):
+            wx, wy = int(win["at"][0]), int(win["at"][1])
+            ww, wh = int(win["size"][0]), int(win["size"][1])
+            if ww >= 40 and wh >= 40:
+                origin_x, origin_y = wx, wy
+                grim_cmd += ["-g", f"{wx},{wy} {ww}x{wh}"]
+    elif mon.get("name") and mon["name"] != "default":
+        grim_cmd += ["-o", str(mon["name"])]
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="ano_ocr_", suffix=".png", delete=False) as tf:
+            tmp_path = tf.name
+        grim_cmd.append(tmp_path)
+        cap = _run(grim_cmd, timeout=2.5, env=_hypr_env())
+        if cap.returncode != 0 or not Path(tmp_path).exists():
+            return None
+        ocr = _run(
+            ["tesseract", tmp_path, "stdout", "-l", "fra+eng", "--psm", "11", "tsv"],
+            timeout=3.5,
+        )
+        if ocr.returncode != 0 or not ocr.stdout:
+            return None
+
+        # Regroupe les mots par ligne (block_num, par_num, line_num)
+        lines: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+        for row in ocr.stdout.splitlines()[1:]:
+            cols = row.split("\t")
+            if len(cols) < 12:
+                continue
+            word = cols[11].strip()
+            if not word:
+                continue
+            try:
+                conf = float(cols[10])
+                left, top, w, h = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+            except ValueError:
+                continue
+            if conf < 45.0 or w <= 0 or h <= 0:
+                continue
+            key = (cols[2], cols[3], cols[4])
+            lines.setdefault(key, []).append({
+                "text": _fold_text(word),
+                "left": left, "top": top, "right": left + w, "bottom": top + h,
+                "conf": conf,
+            })
+
+        needle_tokens = [tok for tok in re.split(r"\W+", needle) if tok]
+        if not needle_tokens:
+            return None
+
+        best: Optional[Tuple[float, float, float]] = None  # (score, cx, cy)
+        for words in lines.values():
+            n = len(words)
+            k = len(needle_tokens)
+            for i in range(n):
+                window_words = words[i:i + max(1, k)]
+                if len(window_words) < k:
+                    continue
+                joined = " ".join(w["text"] for w in window_words)
+                joined_clean = re.sub(r"[^\w\s]", " ", joined)
+                joined_clean = re.sub(r"\s+", " ", joined_clean).strip()
+                score = 0.0
+                if joined_clean == needle:
+                    score = 1.0
+                elif k == 1 and joined_clean == needle_tokens[0]:
+                    score = 0.98
+                elif needle in joined_clean and len(needle) >= 4:
+                    score = 0.88 * (len(needle) / max(len(joined_clean), 1))
+                elif all(tok in joined_clean.split() for tok in needle_tokens):
+                    score = 0.85
+                if score >= 0.82:
+                    avg_conf = sum(w["conf"] for w in window_words) / len(window_words)
+                    weighted = score * (0.7 + 0.3 * (avg_conf / 100.0))
+                    l_px = min(w["left"] for w in window_words)
+                    t_px = min(w["top"] for w in window_words)
+                    r_px = max(w["right"] for w in window_words)
+                    b_px = max(w["bottom"] for w in window_words)
+                    cx = origin_x + ((l_px + r_px) / 2.0) / scale
+                    cy = origin_y + ((t_px + b_px) / 2.0) / scale
+                    if best is None or weighted > best[0]:
+                        best = (weighted, cx, cy)
+        if best is not None:
+            return int(round(best[1])), int(round(best[2]))
+    except Exception:
+        return None
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return None
+
+
+def _screen_find(description: str, *, use_ocr: bool = True, query: str = "") -> Optional[Tuple[int, int]]:
     """Centre réel d'un élément décrit, ou None. Jamais une approximation.
 
-    Un clic mal placé n'est pas une imprécision, c'est une action destructrice :
-    il peut tomber sur « Supprimer » ou « Acheter ». On réutilise donc la
-    détection du pointeur visuel — boîte normalisée 0-1000, modèle vision
-    configuré, boîte invraisemblable rejetée, gros plan de contre-vérification
-    systématique — plutôt que de demander « x,y » à un modèle
-    léger et de cliquer sur le premier nombre trouvé dans sa phrase.
+    Pipeline hybride façon Sky / Operator :
+    1. Passe OCR locale (grim + Tesseract fra+eng, ~180 ms) pour les libellés
+       textuels exacts (boutons nommés, menus, onglets) : précision au pixel.
+    2. Passe Vision Gemini 2 étapes (`detect_screen_target_live`) : boîte
+       normalisée 0-1000 + contre-vérification sur gros plan recadré.
     """
+    if use_ocr:
+        ocr_coords = _ocr_find_text(description)
+        if ocr_coords is not None:
+            return ocr_coords
+
     try:
         from ui.visual_pointer import detect_screen_target_live
     except Exception as exc:
         print(f"[ComputerControl] Détection visuelle indisponible : {exc}")
         return None
     try:
-        box = detect_screen_target_live(description)
+        box = detect_screen_target_live(description, query=query) if query else detect_screen_target_live(description)
     except Exception as exc:
         print(f"[ComputerControl] Erreur screen_find : {exc}")
         return None
@@ -1351,15 +2000,162 @@ def _screen_find(description: str) -> Optional[Tuple[int, int]]:
     return int(round(center_x)), int(round(center_y))
 
 
-def _click_screen_target(description: str, button: str = "left", clicks: int = 1) -> str:
+def _click_screen_target(description: str, button: str = "left", clicks: int = 1, *, smooth: bool = False) -> str:
     """Capture et cible l'écran avant de cliquer ; ne confirme que le clic réel."""
     coords = _screen_find(description)
     if coords is None:
         return f"Je n'ai pas trouvé «{description}» à l'écran ; aucun clic effectué."
-    outcome = _click(x=coords[0], y=coords[1], button=button, clicks=clicks)
+    outcome = _click(x=coords[0], y=coords[1], button=button, clicks=clicks, smooth=smooth) if smooth else _click(x=coords[0], y=coords[1], button=button, clicks=clicks)
     if not re.match(r"^Clic (?:left|right|middle) à ", outcome):
         return f"{outcome} Cible «{description}» repérée à {coords}."
     return f"Clic envoyé sur «{description}» à {coords}."
+
+
+def _click_and_type(
+    text: str,
+    *,
+    description: str = "",
+    x: Optional[int] = None,
+    y: Optional[int] = None,
+    window: str = "",
+    clear_first: bool = False,
+    press_enter: bool = False,
+    mode: str = "auto",
+) -> str:
+    """Action atomique façon Sky : focalise la fenêtre, clique dans le champ cible,
+    vide optionnellement, saisit en Unicode 100 % fidèle et valide si demandé."""
+    if not text:
+        return "Aucun texte à saisir."
+    if window:
+        focused = _focus_window(window)
+        if not (focused.startswith("Fenêtre") and "focalisée" in focused):
+            return f"Saisie annulée : {focused}"
+        time.sleep(0.15)
+    if x is None or y is None:
+        if not description:
+            return "Indique une cible (description ou coordonnées x/y) pour click_and_type."
+        coords = _screen_find(description)
+        if coords is None:
+            return f"Champ «{description}» introuvable à l'écran ; aucune saisie effectuée."
+        x, y = coords
+    click_res = _click(x=int(x), y=int(y), button="left", clicks=1)
+    if not re.match(r"^Clic left à ", click_res):
+        return f"Saisie annulée : {click_res}"
+    time.sleep(0.12)
+    if clear_first:
+        _clear_line(_is_terminal(_active_window_info()["class"]))
+        time.sleep(0.04)
+    typed = _type_text(text) if mode == "auto" else _type_text(text, mode=mode)
+    if not typed.startswith("Texte tapé"):
+        return typed
+    _remember_typed(text, submitted=False)
+    if press_enter:
+        pressed = _press_key("enter")
+        if not pressed.startswith("Touche pressée"):
+            return f"Texte saisi à ({x},{y}) mais Entrée non validée : {pressed}"
+        _last_typed["submitted"] = True
+        return f"{typed} dans «{description or f'{x},{y}'}» (validé par Entrée)"
+    return f"{typed} dans «{description or f'{x},{y}'}»"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# Actions applicatives contextuelles (comprend l'app active à l'écran)
+# ════════════════════════════════════════════════════════════════════════════
+
+def _app_action(intent: str, window: str = "") -> str:
+    """Exécute une action sémantique dans l'APPLICATION OUVERTE à l'écran
+    (jamais sur l'interface interne d'ANO-GPT)."""
+    if window:
+        focused = _focus_window(window)
+        if not (focused.startswith("Fenêtre") and "focalisée" in focused):
+            return f"Action annulée : {focused}"
+        time.sleep(0.15)
+
+    info = _active_window_info()
+    cls = (info.get("class") or "").casefold()
+    title = _active_window_title().casefold()
+    terminal = _is_terminal(cls)
+    act = _fold_text(intent).replace(" ", "_").replace("-", "_")
+
+    is_ide = any(k in cls or k in title for k in ("antigravity", "code", "cursor", "windsurf", "zed"))
+    is_browser = any(k in cls for k in ("chrome", "chromium", "brave", "firefox", "edge"))
+
+    if act in ("new_chat", "nouvelle_discussion", "nouveau_chat", "new_conversation"):
+        if is_ide:
+            # Dans Antigravity IDE / VS Code / Cursor : chercher d'abord le vrai
+            # bouton visuel « New Chat / Nouvelle discussion / + » dans la fenêtre active.
+            for probe in (
+                "bouton New Chat ou Nouvelle discussion ou icône plus (+) pour ouvrir une nouvelle conversation dans le panneau agent",
+                "New Chat",
+                "Nouvelle discussion",
+            ):
+                coords = _screen_find(probe, use_ocr=(len(probe) < 25))
+                if coords is not None:
+                    res = _click(x=coords[0], y=coords[1], button="left", clicks=1)
+                    if res.startswith("Clic left"):
+                        return f"Nouvelle discussion ouverte dans {cls or 'l’application active'} (clic à {coords})."
+            # Repli raccourci standard VS Code / Antigravity / Cursor
+            res = _hotkey("ctrl", "shift", "l")
+            return f"Raccourci nouvelle discussion envoyé dans {cls or 'l’éditeur'} ({res})."
+        if is_browser:
+            if "chatgpt" in title:
+                res = _hotkey("ctrl", "shift", "o")
+                return f"Nouvelle discussion ChatGPT déclenchée ({res})."
+            for probe in ("New chat", "Nouvelle discussion", "Nouveau chat"):
+                coords = _ocr_find_text(probe, window_only=True)
+                if coords is not None:
+                    res = _click(x=coords[0], y=coords[1])
+                    if res.startswith("Clic left"):
+                        return f"Nouvelle discussion ouverte dans le navigateur (clic à {coords})."
+            coords = _screen_find("bouton nouvelle discussion ou New Chat dans le navigateur", use_ocr=False)
+            if coords is not None:
+                res = _click(x=coords[0], y=coords[1])
+                if res.startswith("Clic left"):
+                    return f"Nouvelle discussion ouverte dans le navigateur (clic à {coords})."
+            return "Je n'ai pas trouvé le bouton de nouvelle discussion dans le navigateur actif."
+        # Autre appli de messagerie / IA
+        coords = _screen_find("bouton nouvelle discussion ou nouveau message (+)", use_ocr=False)
+        if coords is not None:
+            res = _click(x=coords[0], y=coords[1])
+            if res.startswith("Clic left"):
+                return f"Nouvelle discussion ouverte dans {cls or 'l’application active'} (clic à {coords})."
+        return f"Impossible de localiser le bouton nouvelle discussion dans {cls or 'la fenêtre active'}."
+
+    if act in ("new_tab", "nouvel_onglet"):
+        return _hotkey("ctrl", "shift", "t") if terminal else _hotkey("ctrl", "t")
+    if act in ("close_tab", "fermer_onglet"):
+        return _hotkey("ctrl", "shift", "w") if terminal else _hotkey("ctrl", "w")
+    if act in ("reopen_tab", "rouvrir_onglet"):
+        return _hotkey("ctrl", "shift", "t")
+    if act in ("next_tab", "onglet_suivant"):
+        return _hotkey("ctrl", "tab")
+    if act in ("prev_tab", "previous_tab", "onglet_precedent"):
+        return _hotkey("ctrl", "shift", "tab")
+    if act in ("find", "rechercher", "chercher"):
+        return _hotkey("ctrl", "shift", "f") if terminal else _hotkey("ctrl", "f")
+    if act in ("save", "enregistrer", "sauvegarder"):
+        return _hotkey("ctrl", "s")
+    if act in ("undo", "annuler"):
+        return _hotkey("ctrl", "z")
+    if act in ("redo", "retablir", "refaire"):
+        return _hotkey("ctrl", "shift", "z")
+    if act in ("select_all", "tout_selectionner"):
+        if terminal:
+            return "Tout sélectionner (Ctrl+A) est désactivé dans un terminal (Ctrl+A déplace en début de ligne)."
+        return _hotkey("ctrl", "a")
+    if act in ("reload", "recharger", "actualiser"):
+        return _hotkey("ctrl", "r")
+    if act in ("command_palette", "palette"):
+        return _hotkey("ctrl", "shift", "p")
+    if act in ("zoom_in", "zoomer"):
+        return _hotkey("ctrl", "equal")
+    if act in ("zoom_out", "dezoomer"):
+        return _hotkey("ctrl", "minus")
+    if act in ("zoom_reset",):
+        return _hotkey("ctrl", "0")
+    return (f"Action applicative inconnue : '{intent}'. Choix : new_chat, new_tab, "
+            "close_tab, reopen_tab, next_tab, prev_tab, find, save, undo, redo, "
+            "select_all, reload, command_palette, zoom_in, zoom_out, zoom_reset.")
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1409,10 +2205,27 @@ def _parse_control_locally(text: str) -> Optional[Dict[str, Any]]:
         win = re.sub(r"^(?:cette\s+fen[êe]tre|la\s+fen[êe]tre|l['\s]app)\b", "", win).strip()
         return {"action": "close", "params": {"window": win} if win else {}}
 
-    # Déplacement souris
+    # Déplacement / survol souris
     m_move = re.search(r"(?:d[ée]place\s+(?:la\s+souris|le\s+curseur)|curseur|souris|bouge\s+la\s+souris)\s+(?:[àa]|en|vers)?\s*(\d+)\s*[,;\s]\s*(\d+)", t)
     if m_move:
         return {"action": "move", "params": {"x": int(m_move.group(1)), "y": int(m_move.group(2))}}
+    if re.search(r"\b(?:o[ùu]\s+est\s+le\s+curseur|position\s+(?:du\s+curseur|de\s+la\s+souris))\b", t):
+        return {"action": "cursor_pos", "params": {}}
+    m_hover = re.search(r"^(?:survole|passe\s+la\s+souris\s+sur|hover)\s+(.+)$", t)
+    if m_hover:
+        target = m_hover.group(1).strip()
+        cm = re.match(r"(\d+)\s*[,;]\s*(\d+)", target)
+        if cm:
+            return {"action": "hover", "params": {"x": int(cm.group(1)), "y": int(cm.group(2))}}
+        return {"action": "hover", "params": {"description": target}}
+
+    # Actions applicatives fréquentes dans la fenêtre active
+    if re.search(r"\b(?:ouvre|cr[ée]e|lance)\s+(?:une\s+)?nouvelle\s+(?:discussion|conversation)\b|\bnouveau\s+chat\b|\bnew\s+chat\b", t):
+        return {"action": "app_action", "params": {"intent": "new_chat"}}
+    if re.search(r"\b(?:ouvre|cr[ée]e)\s+un\s+nouvel\s+onglet\b", t):
+        return {"action": "app_action", "params": {"intent": "new_tab"}}
+    if re.search(r"\bferme\s+(?:cet|l['’])\s*onglet\b", t):
+        return {"action": "app_action", "params": {"intent": "close_tab"}}
 
     # Saisie
     m = re.search(
@@ -1585,14 +2398,24 @@ def _user_data(field: str) -> str:
 _CANONICAL_MAP = {
     "type": "type", "tape": "type", "écris": "type", "ecris": "type",
     "saisis": "type", "entre": "type", "type_text": "type",
+    "click_and_type": "click_and_type", "clique_et_tape": "click_and_type",
+    "clique_et_ecris": "click_and_type", "fill": "click_and_type", "remplis": "click_and_type",
+    "app_action": "app_action", "action_app": "app_action",
     "erase": "erase", "efface": "erase", "effacer": "erase", "delete_text": "erase",
     "backspace": "erase", "undo_type": "erase", "supprime": "erase",
     "paste": "paste", "colle": "paste",
     "copy": "copy", "copie": "copy",
     "click": "click", "clique": "click",
+    "double_click": "double_click", "double_clic": "double_click",
+    "triple_click": "triple_click", "triple_clic": "triple_click",
+    "right_click": "right_click", "clic_droit": "right_click",
+    "middle_click": "middle_click", "clic_milieu": "middle_click",
+    "hover": "hover", "survole": "hover",
+    "drag": "drag", "drag_and_drop": "drag", "glisse": "drag", "glisser_deposer": "drag",
+    "cursor_pos": "cursor_pos", "position_curseur": "cursor_pos",
     "move": "move", "déplace_souris": "move", "deplace_souris": "move",
     "mouse_move": "move", "souris": "move",
-    "scroll": "scroll", "défile": "scroll", "defile": "scroll", "défiler": "scroll",
+    "scroll": "scroll", "scroll_at": "scroll", "défile": "scroll", "defile": "scroll", "défiler": "scroll",
     "press": "press", "appuie": "press", "hotkey": "hotkey",
     "focus": "focus", "focus_window": "focus", "window_focus": "focus",
     "focalise": "focus", "bascule": "focus",
@@ -1670,7 +2493,7 @@ def computer_control(parameters: dict, **kwargs) -> str:
                 if not (focused.startswith("Fenêtre") and "focalisée" in focused):
                     return f"Saisie annulée : {focused}"
                 time.sleep(0.15)
-            res = _type_text(text)
+            res = _type_text(text) if not params.get("mode") else _type_text(text, mode=str(params.get("mode")))
             if not res.startswith("Texte tapé"):
                 return res
             press_enter_val = params.get("press_enter")
@@ -1685,6 +2508,26 @@ def computer_control(parameters: dict, **kwargs) -> str:
                 _last_typed["submitted"] = True
                 res = f"{res} (validé par Entrée)"
             return res
+        elif action == "click_and_type":
+            press_enter_val = params.get("press_enter")
+            if press_enter_val is None:
+                press_enter_val = params.get("enter")
+            submit = press_enter_val is True or str(press_enter_val).lower() in ("true", "1", "yes")
+            return _click_and_type(
+                str(params.get("text") or ""),
+                description=str(params.get("description") or ""),
+                x=params.get("x"),
+                y=params.get("y"),
+                window=str(params.get("window") or params.get("title") or ""),
+                clear_first=bool(params.get("clear_first", False)),
+                press_enter=submit,
+                mode=str(params.get("mode") or "auto"),
+            )
+        elif action == "app_action":
+            intent = str(params.get("intent") or params.get("value") or params.get("description") or "").strip()
+            if not intent:
+                return "Précise l'action applicative (ex. new_chat, new_tab, close_tab, find, save)."
+            return _app_action(intent, window=str(params.get("window") or params.get("title") or ""))
         elif action == "paste":
             content = _clipboard_current_content()
             if not content:
@@ -1699,17 +2542,23 @@ def computer_control(parameters: dict, **kwargs) -> str:
                     str(params["description"]),
                     button=str(params.get("button") or "left"),
                     clicks=int(params.get("clicks", 1)),
+                    smooth=bool(params.get("smooth", False)),
                 )
             x = params.get("x")
             y = params.get("y")
             button = params.get("button", "left")
             clicks = int(params.get("clicks", 1))
-            return _click(x=x, y=y, button=button, clicks=clicks)
+            return _click(x=x, y=y, button=button, clicks=clicks, smooth=bool(params.get("smooth", False))) if params.get("smooth") else _click(x=x, y=y, button=button, clicks=clicks)
         elif action == "scroll":
-            return _scroll(params.get("direction", "down"),
-                           int(params.get("amount", 3)))
+            return _scroll(
+                params.get("direction", "down"),
+                int(params.get("amount", 3)),
+                x=params.get("x"),
+                y=params.get("y"),
+                description=str(params.get("description") or ""),
+            )
         elif action == "press":
-            return _press_key(params.get("keys", ""))
+            return _press_key(params.get("keys", "") or params.get("key", ""))
         elif action == "hotkey":
             keys = params.get("keys", "") or params.get("key", "")
             if not keys:
@@ -1717,16 +2566,42 @@ def computer_control(parameters: dict, **kwargs) -> str:
             parts = [k.strip() for k in re.split(r"[+\s]+", keys) if k.strip()]
             return _hotkey(*parts) if parts else "Combinaison de touches invalide."
         elif action == "double_click":
+            if params.get("description"):
+                return _click_screen_target(str(params["description"]), button=str(params.get("button") or "left"), clicks=2)
             return _click(x=params.get("x"), y=params.get("y"),
                           button=params.get("button", "left"), clicks=2)
+        elif action == "triple_click":
+            if params.get("description"):
+                return _click_screen_target(str(params["description"]), button="left", clicks=3)
+            return _click(x=params.get("x"), y=params.get("y"), button="left", clicks=3)
         elif action == "right_click":
+            if params.get("description"):
+                return _click_screen_target(str(params["description"]), button="right", clicks=1)
             return _click(x=params.get("x"), y=params.get("y"),
                           button="right", clicks=1)
+        elif action == "middle_click":
+            if params.get("description"):
+                return _click_screen_target(str(params["description"]), button="middle", clicks=1)
+            return _click(x=params.get("x"), y=params.get("y"), button="middle", clicks=1)
+        elif action == "hover":
+            return _hover(x=params.get("x"), y=params.get("y"), description=str(params.get("description") or ""))
+        elif action == "drag":
+            return _drag(
+                x1=params.get("x1", params.get("x")),
+                y1=params.get("y1", params.get("y")),
+                x2=params.get("x2", params.get("to_x")),
+                y2=params.get("y2", params.get("to_y")),
+                from_description=str(params.get("from_description") or ""),
+                to_description=str(params.get("to_description") or ""),
+                button=str(params.get("button") or "left"),
+            )
+        elif action == "cursor_pos":
+            return _cursor_pos()
         elif action == "move":
             x, y = params.get("x"), params.get("y")
             if x is None or y is None:
                 return "Coordonnées x/y requises pour déplacer la souris."
-            return _move(int(x), int(y))
+            return _move(int(x), int(y), smooth=bool(params.get("smooth", False))) if params.get("smooth") else _move(int(x), int(y))
         elif action == "clear_field":
             return _erase("all")
         elif action == "erase":

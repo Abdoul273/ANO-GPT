@@ -153,8 +153,7 @@ CAPABILITIES: tuple[Capability, ...] = (
         "Contrôle de l'ordinateur",
         "Santé de la machine",
         "Charge CPU, RAM, température, disque, fenêtre et bureau actifs.",
-        "Lecture réelle des compteurs, pas une estimation. Utile avant un "
-        "traitement lourd : la machine a deux cœurs et 11 Go.",
+        "Lecture réelle des compteurs (CPU, RAM, température, disque), pas une estimation.",
         ("où en est le PC", "il reste de la RAM ?", "température CPU"),
     ),
     # Vision — highlight

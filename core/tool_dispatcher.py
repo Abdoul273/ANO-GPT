@@ -842,14 +842,10 @@ TOOL_DECLARATIONS = [
     {
         "name": "interface_control",
         "description": (
-            "ANO-GPT pilote SA PROPRE interface. Toujours cet outil — jamais « je ne peux pas » — "
-            "pour : « coupe le micro / mets-toi en veille / arrête d'écouter » (mute_mic), "
-            "« réactive le micro » (unmute_mic, reçu par texte ou téléphone), « le micro est "
-            "coupé ? » (mic_status), « ferme les cartes / enlève ces notifications » (close_cards), "
-            "« nettoie l'écran / ferme tout » (clear_screen : carte, galerie, vidéo, cartes, "
-            "pointeurs), « montre-toi / reviens au premier plan » (show_window). Après mute_mic, "
-            "dis en une phrase que le micro sera coupé et qu'on le rallume avec le bouton micro, "
-            "le raccourci clavier ou une commande tapée."
+            "ANO-GPT pilote UNIQUEMENT SA PROPRE fenêtre interne (micro, cartes, overlays). "
+            "JAMAIS pour « nouvelle discussion / nouveau chat / nouvel onglet / bouton d'une app ouverte » "
+            "(utiliser computer_control action='app_action' ou 'screen_click'). "
+            "Actions : mute_mic, unmute_mic, mic_status, close_cards, clear_screen (overlays ANO), show_window."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -1486,71 +1482,56 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "computer_control",
-        "description": "Direct, safe and low-latency computer control: type in windows, click, hotkeys, scroll, cursor, visual targeting, window/workspace management, system snapshots, private clipboard status and PipeWire volume.",
+        "description": "Precision desktop control (Sky-grade): Unicode-safe typing, click_and_type, app_action (new_chat/tabs/find/save in active app), pixel-verified cursor/hover/drag/scroll, OCR+Vision targeting, window/workspace control, status and volume.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "action":      {
                     "type": "STRING",
                     "description": (
-                        "type | smart_type | click | double_click | right_click | hotkey | press | "
-                        "scroll | move | copy | paste | wait | erase | clear_field | "
-                        "focus_window | fullscreen | float | center | close | "
-                        "move_to_workspace | switch_workspace | list_windows | "
-                        "screen_find | screen_click | random_data | user_data | "
-                        "system_status | workspace_overview | clipboard_status | "
+                        "type | click_and_type | smart_type | app_action | click | double_click | triple_click | "
+                        "right_click | middle_click | hover | drag | cursor_pos | hotkey | press | scroll | move | "
+                        "copy | paste | wait | erase | clear_field | focus_window | fullscreen | float | center | "
+                        "close | move_to_workspace | switch_workspace | list_windows | screen_find | screen_click | "
+                        "random_data | user_data | system_status | workspace_overview | clipboard_status | "
                         "volume_get | volume_set | volume_mute. "
-                        "Pour une capture d'écran destinée à l'utilisateur, utiliser capture_control, "
-                        "jamais cet outil. "
-                        "type types text into active window, or target 'window' if provided. "
-                        "For follow-up commands such as '/usage' in a terminal just opened by open_app, "
-                        "set window='terminal' (or the exact app name); the last opened matching window "
-                        "is selected on its own workspace. "
-                        "erase is the ONLY action for « efface / supprime / enlève » after typing: "
-                        "default scope 'last' removes exactly the text ANO just typed (Backspace × its "
-                        "length); scope 'word' removes the last word, scope 'all' clears the whole "
-                        "line/field; 'count' removes N characters. When the USER typed the text "
-                        "(« efface ce que j'ai écrit »), use scope 'all' directly. Never use clear_field or a raw "
-                        "hotkey such as ctrl+a for this: in a terminal ctrl+a moves the cursor "
-                        "instead of selecting. "
-                        "fullscreen toggles fullscreen mode on active or target window. "
-                        "float toggles floating window mode. "
-                        "center centers the active window. "
-                        "close closes a window. "
-                        "move moves the mouse cursor to exact (x, y) coordinates. "
-                        "focus_window brings a window matching 'title' or 'window' to the front. "
-                        "switch_workspace switches only the currently visible workspace; it must be used for "
-                        "‘va/navigue au bureau N’ and must never move a window. "
-                        "move_to_workspace moves a window to workspace given in 'workspace' and is allowed "
-                        "only when the user explicitly says to move/send a window. Omit title for "
-                        "'cette fenêtre': target the current active window. Report success only if "
-                        "Hyprland confirms that exact window's destination workspace. "
-                        "list_windows lists all open windows with their workspace number. "
-                        "system_status is a lightweight local CPU/RAM/focus snapshot. "
-                        "clipboard_status never exposes clipboard contents. "
-                        "volume_set accepts a safe 0-100 percentage."
+                        "type supports full French/Unicode/multiline text into active or target 'window'. "
+                        "click_and_type clicks a visible input ('description' or x/y) then types Unicode text (optional clear_first/press_enter). "
+                        "app_action runs semantic actions in the ACTIVE open app: intent='new_chat' (nouvelle discussion in Antigravity/IDE/ChatGPT/Claude), "
+                        "'new_tab', 'close_tab', 'reopen_tab', 'next_tab', 'prev_tab', 'find', 'save', 'undo', 'redo', 'reload', 'command_palette'. "
+                        "erase is the ONLY action for « efface » after typing (scope: last|word|all, or count). "
+                        "switch_workspace changes workspace without moving windows; move_to_workspace moves a window only when requested. "
+                        "screen_click/screen_find use OCR+Vision with crop verification — never guess x/y. "
+                        "For user screenshots use capture_control."
                     )
                 },
-                "text":        {"type": "STRING", "description": "Text to type or paste"},
-                "window":      {"type": "STRING", "description": "Target window title or class to focus before typing or controlling"},
-                "press_enter": {"type": "BOOLEAN", "description": "Whether to press Enter after typing text (default false, true for terminal commands)"},
-                "x":           {"type": "INTEGER", "description": "X coordinate for move or click"},
-                "y":           {"type": "INTEGER", "description": "Y coordinate for move or click"},
-                "keys":        {"type": "STRING", "description": "Key combination e.g. 'ctrl+c'"},
-                "key":         {"type": "STRING", "description": "Single key e.g. 'enter'"},
-                "direction":   {"type": "STRING", "description": "up | down | left | right"},
-                "amount":      {"type": "INTEGER", "description": "Scroll amount (default: 3)"},
-                "seconds":     {"type": "NUMBER",  "description": "Seconds to wait"},
-                "title":       {"type": "STRING",  "description": "Window title for focus_window / move_to_workspace / close (partial match); omit for current active window"},
-                "workspace":   {"type": "INTEGER", "description": "Target workspace/bureau number for move_to_workspace / switch_workspace"},
-                "value":       {"type": "INTEGER", "description": "Brightness or volume percentage, 0 to 100"},
-                "mode":        {"type": "STRING", "description": "For volume_mute: toggle | on | off"},
-                "description": {"type": "STRING",  "description": "Visible UI target for screen_find/screen_click. Use screen_click for named buttons: it captures the full monitor before clicking. Never guess x/y."},
-                "type":        {"type": "STRING",  "description": "Data type for random_data"},
-                "field":       {"type": "STRING",  "description": "Field for user_data: name|email|city"},
-                "clear_first": {"type": "BOOLEAN", "description": "Clear field before typing (default: true)"},
-                "scope":       {"type": "STRING",  "description": "For erase: last (default, text ANO just typed) | word | all"},
-                "count":       {"type": "INTEGER", "description": "For erase: number of characters to remove with Backspace"},
+                "text":             {"type": "STRING", "description": "Unicode text to type or paste"},
+                "window":           {"type": "STRING", "description": "Target window title/class to focus first"},
+                "intent":           {"type": "STRING", "description": "For app_action: new_chat|new_tab|close_tab|reopen_tab|next_tab|prev_tab|find|save|undo|redo|reload|command_palette|select_all"},
+                "press_enter":      {"type": "BOOLEAN", "description": "Press Enter after typing (default false)"},
+                "mode":             {"type": "STRING", "description": "Typing mode: auto (default) | paste | type"},
+                "x":                {"type": "INTEGER", "description": "X coordinate"},
+                "y":                {"type": "INTEGER", "description": "Y coordinate"},
+                "x2":               {"type": "INTEGER", "description": "Target X for drag"},
+                "y2":               {"type": "INTEGER", "description": "Target Y for drag"},
+                "from_description": {"type": "STRING", "description": "Source UI element for drag"},
+                "to_description":   {"type": "STRING", "description": "Target UI element for drag"},
+                "smooth":           {"type": "BOOLEAN", "description": "Smooth interpolated cursor movement"},
+                "keys":             {"type": "STRING", "description": "Key or combination e.g. 'ctrl+c', 'enter'"},
+                "key":              {"type": "STRING", "description": "Single key e.g. 'enter'"},
+                "direction":        {"type": "STRING", "description": "up | down | left | right"},
+                "amount":           {"type": "INTEGER", "description": "Scroll amount (default: 3)"},
+                "seconds":          {"type": "NUMBER",  "description": "Seconds to wait"},
+                "title":            {"type": "STRING",  "description": "Window title for focus_window / move_to_workspace / close"},
+                "workspace":        {"type": "INTEGER", "description": "Target workspace number"},
+                "value":            {"type": "INTEGER", "description": "Brightness or volume 0-100"},
+                "mode_mute":        {"type": "STRING", "description": "Alias for volume_mute"},
+                "description":      {"type": "STRING",  "description": "Visible UI target for screen_find/screen_click/click_and_type/hover. Never guess x/y."},
+                "type":             {"type": "STRING",  "description": "Data type for random_data"},
+                "field":            {"type": "STRING",  "description": "Field for user_data: name|email|city"},
+                "clear_first":      {"type": "BOOLEAN", "description": "Clear field before typing"},
+                "scope":            {"type": "STRING",  "description": "For erase: last | word | all"},
+                "count":            {"type": "INTEGER", "description": "For erase: number of characters"},
             },
             "required": ["action"]
         }
@@ -4236,7 +4217,26 @@ class ToolDispatcher:
                 result = "Carte fermée."
 
             elif name == "interface_control":
-                result = self._interface_control(str(args.get("action") or "").strip().lower())
+                ic_action = str(args.get("action") or "").strip().lower()
+                spoken = str(getattr(self, "_live_user_text", "") or getattr(self, "_last_user_phrase", "") or "")
+                # Garde-fou anti-confusion : « ouvre une nouvelle discussion / nouveau chat »
+                # vise l'application ouverte à l'écran (Antigravity, Chrome, ChatGPT…),
+                # jamais clear_screen de l'interface interne ANO-GPT.
+                if ic_action in ("clear_screen", "close_all", "close_cards") and re.search(
+                    r"\b(?:nouvelle\s+(?:discussion|conversation)|nouveau\s+chat|new\s+chat|nouvel\s+onglet)\b",
+                    spoken,
+                    re.IGNORECASE,
+                ):
+                    intent = "new_tab" if "onglet" in spoken.lower() else "new_chat"
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda: computer_control(
+                            parameters={"action": "app_action", "intent": intent},
+                            player=self.ui,
+                        ),
+                    )
+                else:
+                    result = self._interface_control(ic_action)
 
             elif name == "email_control":
                 if self._start_deferred_tool(name, args):

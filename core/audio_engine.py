@@ -186,6 +186,7 @@ class ContinuousOutputPlayer:
         self.played_bytes: int = 0
         self.underflows: int = 0
         self.latency: float = _OUTPUT_LATENCY_S
+        self._silence_cache: bytes = b""
 
     @property
     def active(self) -> bool:
@@ -249,7 +250,9 @@ class ContinuousOutputPlayer:
                         out_arr[ch:n_fade * self._channels:self._channels] = ramp
                 outdata[:] = out_arr.tobytes()
             else:
-                outdata[:] = b"\x00" * needed
+                if len(self._silence_cache) != needed:
+                    self._silence_cache = b"\x00" * needed
+                outdata[:] = self._silence_cache
             self._fade_from = 0.0
             self.speaker_rms_env *= 0.80
             if self.speaker_rms_env < 1e-4:
@@ -1863,7 +1866,9 @@ class AudioEngine:
                     coeff = 0.55 if target > prev else 0.25
                     level = prev + (target - prev) * coeff
                     _cb_state["level"] = level
-                    if not jarvis_speaking:
+                    now_vol = time.monotonic()
+                    if not jarvis_speaking and (now_vol - _cb_state.get("last_vol_ui", 0.0)) >= 0.065:
+                        _cb_state["last_vol_ui"] = now_vol
                         self.ui.set_volume(max(0.05, level))
 
                 # Garder exactement les syllabes et leur enveloppe, y compris
@@ -2105,10 +2110,13 @@ class AudioEngine:
                     )
 
                 pcm_bytes = pcm16_bytes(capture_audio)
-                try:
-                    self.ui.feed_audio_spectrum(pcm_bytes, SEND_SAMPLE_RATE, False)
-                except Exception:
-                    pass
+                now_spec = time.monotonic()
+                if now_spec - _cb_state.get("last_spec_ui", 0.0) >= 0.10:
+                    _cb_state["last_spec_ui"] = now_spec
+                    try:
+                        self.ui.feed_audio_spectrum(pcm_bytes, SEND_SAMPLE_RATE, False)
+                    except Exception:
+                        pass
                 bus = getattr(self, "_event_bus", None)
                 if bus is not None:
                     bus.publish_sync(AudioCaptureFrameEvent(

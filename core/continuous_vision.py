@@ -1015,13 +1015,9 @@ class ContinuousVisionEngine:
 # ─────────────────────────────────────────────────────────────────────────────
 
 _ACTIVATION_PATTERNS = (
-    r"regarde ce que je te montre",
-    r"regarde ce que je montre",
-    r"regarde ce que je fais",
-    r"regarde ce que j[' ]ai",
-    r"regarde bien",
-    r"regarde [çc]a",
-    r"regarde l[' ]objet",
+    r"regarde (?:bien )?ce que je te montre",
+    r"regarde (?:bien )?ce que je montre",
+    r"regarde (?:bien )?ce que je fais",
     r"active la vision continue",
     r"lance la vision continue",
     r"d[ée]marre la vision continue",
