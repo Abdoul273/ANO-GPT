@@ -187,6 +187,14 @@ class JarvisUI:
         self._win.on_voice_change = cb
 
     @property
+    def on_interrupt_mode_change(self):
+        return self._win.on_interrupt_mode_change
+
+    @on_interrupt_mode_change.setter
+    def on_interrupt_mode_change(self, cb):
+        self._win.on_interrupt_mode_change = cb
+
+    @property
     def on_brain_change(self):
         return self._win.on_brain_change
 

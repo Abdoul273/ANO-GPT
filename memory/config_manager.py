@@ -501,6 +501,19 @@ def save_live_voice(voice_name: str) -> None:
     _default_manager._cache = None
 
 
+def save_voice_interrupt_mode(mode: str) -> str:
+    """Persiste le mode d'interruption vocale (full_duplex | keywords | manual)."""
+    from core.live_speech_config import normalise_voice_interrupt_mode
+
+    normalised = normalise_voice_interrupt_mode(mode)
+    _default_manager._file.update({
+        "voice_interrupt_mode": normalised,
+        "voice_barge_in_enabled": normalised != "manual",
+    })
+    _default_manager._cache = None
+    return normalised
+
+
 def save_conversation_language(language: str) -> None:
     """Persist the explicit conversation-language choice without touching secrets."""
     from core.conversation_language import normalise_conversation_language

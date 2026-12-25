@@ -529,6 +529,7 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
     _reset_speech_sync = AudioEngine._reset_speech_sync
     _clear_interrupted = AudioEngine._clear_interrupted
     interrupt = AudioEngine.interrupt
+    handle_server_interrupted = AudioEngine.handle_server_interrupted
     discard_model_audio = AudioEngine.discard_model_audio
     _end_discarded_turn = AudioEngine._end_discarded_turn
     _DISCARD_TURN_MAX_S = AudioEngine._DISCARD_TURN_MAX_S
@@ -545,6 +546,7 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
     _on_stt_provider_change = SessionManager._on_stt_provider_change
     _on_voice_provider_change = SessionManager._on_voice_provider_change
     _on_live_voice_change = SessionManager._on_live_voice_change
+    _on_interrupt_mode_change = SessionManager._on_interrupt_mode_change
     _on_brain_provider_change = SessionManager._on_brain_provider_change
     _try_switch_conversation_language = SessionManager._try_switch_conversation_language
     _watch_live_voice_change = SessionManager._watch_live_voice_change
@@ -584,6 +586,7 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
     _execute_tool = ToolDispatcher._execute_tool
     _verify_sensitive_voice_command = ToolDispatcher._verify_sensitive_voice_command
     _execute_tool_batch = ToolDispatcher._execute_tool_batch
+    _cancel_tool_calls = ToolDispatcher._cancel_tool_calls
     _compute_deep_research = staticmethod(ToolDispatcher._compute_deep_research)
     _deliver_deep_research = ToolDispatcher._deliver_deep_research
     _deliver_image_generation = ToolDispatcher._deliver_image_generation
@@ -754,6 +757,11 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
         # reçoit la session. Les annuler permet au bouton Arrêter de stopper
         # l'action en cours sans fermer la connexion Gemini.
         self._active_tool_tasks: set[asyncio.Task] = set()
+        self._tool_tasks_by_id: dict[str, asyncio.Task] = {}
+        self._full_duplex_active: bool | None = None
+        self._headphones_active: bool = False
+        self._barge_duck_until: float = 0.0
+        self._output_reopen_evt: threading.Event | None = None
         # Une recherche profonde peut durer plus longtemps que le délai accordé
         # à un appel d'outil par Gemini Live. Elle vit donc hors du tour Live,
         # avec une référence forte pour survivre jusqu'à la livraison du résultat.
@@ -821,6 +829,7 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
         self.ui.on_plugin_toggle          = self._on_plugin_toggle
         self.ui.on_mic_sensitivity_change = self._on_mic_sensitivity_change
         self.ui.on_voice_change           = self._on_live_voice_change
+        self.ui.on_interrupt_mode_change  = self._on_interrupt_mode_change
         self.ui.on_brain_change           = self._on_brain_provider_change
         self.ui.on_stt_provider_change = self._on_stt_provider_change
         self.ui.on_voice_provider_change = self._on_voice_provider_change

@@ -19,6 +19,82 @@ DEFAULT_LIVE_VOICE = "Charon"
 DEFAULT_LIVE_CAPTIONS_PROVIDER = "gemini_live"
 DEFAULT_SENSITIVE_COMMAND_TRANSCRIBE_MODEL = TRANSCRIBE_MODEL
 
+DEFAULT_VOICE_INTERRUPT_MODE = "full_duplex"
+VOICE_INTERRUPT_MODES: tuple[tuple[str, str], ...] = (
+    ("full_duplex", "Naturelle (full-duplex Gemini Live — recommandé)"),
+    ("keywords", "Mots-clés locaux (« Ano stop », « écoute »)"),
+    ("manual", "Manuel (bouton Arrêter / Échap uniquement)"),
+)
+_VOICE_INTERRUPT_MODE_KEYS = {key for key, _ in VOICE_INTERRUPT_MODES}
+
+
+def normalise_voice_interrupt_mode(value: str | None) -> str:
+    """Normalise le mode d'interruption vocale vers une valeur canonique."""
+    cleaned = str(value or "").strip().casefold()
+    if cleaned in _VOICE_INTERRUPT_MODE_KEYS:
+        return cleaned
+    return DEFAULT_VOICE_INTERRUPT_MODE
+
+
+def voice_interrupt_mode(config: dict | None = None) -> str:
+    """Détermine le mode d'interruption actif depuis la configuration.
+
+    Compatibilité ascendante : si seule l'ancienne clé
+    ``voice_barge_in_enabled: false`` est présente, on respecte le mode
+    ``manual``. Sinon le mode ``full_duplex`` (style Gemini Live) s'applique.
+    """
+    cfg = config or {}
+    if "voice_interrupt_mode" in cfg and cfg.get("voice_interrupt_mode") is not None:
+        return normalise_voice_interrupt_mode(cfg.get("voice_interrupt_mode"))
+    if "voice_barge_in_enabled" in cfg and not bool(cfg.get("voice_barge_in_enabled")):
+        return "manual"
+    return DEFAULT_VOICE_INTERRUPT_MODE
+
+
+def build_realtime_input_config(
+    config: dict | None = None,
+    *,
+    full_duplex_active: bool = False,
+    headphones: bool = False,
+    types_module: Any = None,
+) -> Any:
+    """Construit ``RealtimeInputConfig`` pour Gemini Live.
+
+    * En **full-duplex** (PipeWire WebRTC AEC3 ou casque) :
+      ``START_OF_ACTIVITY_INTERRUPTS`` laisse Gemini Live interrompre
+      instantanément sa génération dès que l'utilisateur reprend la parole,
+      exactement comme Gemini Live / Antigravity Live. Sur haut-parleurs, la
+      sensibilité de démarrage est réglée sur ``LOW`` pour ignorer tout résidu
+      d'écho ; sur casque, ``HIGH`` maximise la réactivité.
+    * En **half-duplex / manuel** : ``NO_INTERRUPTION`` protège contre toute
+      auto-interruption accidentelle.
+    """
+    if types_module is None:
+        from google.genai import types as types_module
+
+    silence_ms = live_end_silence_ms(config)
+    aad_kwargs: dict[str, Any] = {}
+    if silence_ms is not None:
+        aad_kwargs["silence_duration_ms"] = silence_ms
+
+    if full_duplex_active:
+        start_enum = getattr(types_module, "StartSensitivity", None)
+        if start_enum is not None:
+            aad_kwargs["start_of_speech_sensitivity"] = (
+                start_enum.START_SENSITIVITY_HIGH
+                if headphones
+                else start_enum.START_SENSITIVITY_LOW
+            )
+        aad_kwargs["prefix_padding_ms"] = 120
+        handling = types_module.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS
+    else:
+        handling = types_module.ActivityHandling.NO_INTERRUPTION
+
+    return types_module.RealtimeInputConfig(
+        automatic_activity_detection=types_module.AutomaticActivityDetection(**aad_kwargs),
+        activity_handling=handling,
+    )
+
 
 def live_captions_provider(config: dict | None = None) -> str:
     """Retourne le fournisseur de sous-titres, avec migration sûre.

@@ -9,9 +9,11 @@ Les règles de travail (périmètre, tests, quota) sont globales et vivent dans
   directement sur la voix.
 - **Une seule carte** : `core/map_render.py`, plein cadre. Ne jamais en
   introduire une seconde.
-- **L'assistant ne doit jamais s'entendre lui-même** : pendant qu'il parle,
-  rien ne part au modèle (half-duplex, dans le callback micro de `main.py`).
-  Aucun réglage de seuil ne remplace ça — sa voix est une vraie voix humaine.
+- **L'assistant ne doit jamais s'entendre lui-même** : en mode full-duplex
+  (par défaut), la voix d'ANO est soustraite hors GIL par WebRTC AEC3
+  PipeWire (`anogpt_mic_aec` + `anogpt_speaker_aec`, voir `core/audio_router.py`
+  et `core/audio_engine.py`), ou bypassée uniquement sur casque détecté. Sans
+  AEC ni casque, le repli half-duplex coupe le micro pendant la parole.
 - Le socket de contrôle (`core/ipc.py`) est le pont vers les agents MCP
   (`anogpt_mcp.py`, `core/tool_bridge.py`).
 - Antigravity (`agy`) lit `~/.gemini/config/mcp_config.json`, **pas** celui de

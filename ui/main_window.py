@@ -106,6 +106,7 @@ class MainWindow(
         self.on_plugin_toggle          = None
         self.on_mic_sensitivity_change = None
         self.on_voice_change           = None
+        self.on_interrupt_mode_change  = None
         # Changement de cerveau : la session Live doit repartir pour que le
         # nouveau fournisseur prenne effet sans redémarrer l'application.
         self.on_brain_change           = None

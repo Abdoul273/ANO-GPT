@@ -477,6 +477,23 @@ def portaudio_input_device(sounddevice) -> Optional[str]:
     return None
 
 
+def portaudio_output_device(sounddevice) -> Optional[str]:
+    """Nom du pont PortAudio qui respecte ``PULSE_SINK`` (sortie AEC PipeWire)."""
+    try:
+        devices = sounddevice.query_devices()
+    except Exception:
+        return None
+    names = {
+        str(device.get("name") or "").strip().casefold(): device
+        for device in devices
+        if int(device.get("max_output_channels") or 0) > 0
+    }
+    for candidate in ("pulse", "pipewire"):
+        if candidate in names:
+            return candidate
+    return None
+
+
 def probe_choice() -> ChosenDevice:
     """Retourne le micro que choisirait la politique, sans rien modifier.
 
@@ -635,12 +652,15 @@ def enable_echo_cancel(master_source: str, master_sink: Optional[str] = None) ->
         f"source_name={virtual_source}",
         "source_properties=device.description=ANO-GPT-AEC",
         "aec_method=webrtc",
-        "aec_args=\"analog_gain_control=0 digital_gain_control=1\"",
+        (
+            'aec_args="webrtc.gain_control=false webrtc.high_pass_filter=true '
+            'webrtc.noise_suppression=true webrtc.voice_detection=false"'
+        ),
     ]
     # Sans référence de lecture, WebRTC n'a rien à soustraire : la source
-    # « nettoyée » contenait la voix d'ANO entière et « stop » restait
+    # « nettoyée » contenait la voix d'ANO entière et l'interruption restait
     # inaudible. On crée donc toujours le puits AEC (sur le puits par défaut)
-    # et on y déplace la lecture de CE processus (voir route_own_playback_to_aec).
+    # et on y route directement la lecture de CE processus via PULSE_SINK.
     if not master_sink:
         master_sink = default_sink_name()
     if master_sink:
@@ -664,6 +684,50 @@ def disable_echo_cancel() -> None:
 
 
 _AEC_SINK = "anogpt_speaker_aec"
+
+
+def echo_cancel_source_name() -> Optional[str]:
+    return _echo_source_name
+
+
+def echo_cancel_sink_name() -> Optional[str]:
+    return _AEC_SINK if _echo_source_name is not None else None
+
+
+_HEADPHONE_HINTS = (
+    "headset", "headphone", "headphones", "écouteur", "ecouteur",
+    "casque", "earphone", "earbud", "airpods", "buds", "cetw",
+)
+
+
+def is_headphones_output() -> bool:
+    """True si la sortie active est un casque ou des écouteurs (zéro écho acoustique)."""
+    default_sink = default_sink_name()
+    sinks = _pactl_json("list", "sinks") or []
+    for sink in sinks:
+        name = str(sink.get("name") or "")
+        if not name or name.startswith("anogpt_"):
+            continue
+        if default_sink and name != default_sink:
+            continue
+        props = sink.get("properties", {}) or {}
+        form = str(props.get("device.form_factor") or "").casefold()
+        desc = str(sink.get("description") or props.get("node.nick") or "").casefold()
+        active_port = str(sink.get("active_port") or "").casefold()
+        bus = str(props.get("device.bus") or "").casefold()
+        if form in {"headset", "headphone", "headphones"}:
+            return True
+        if any(hint in desc or hint in active_port for hint in _HEADPHONE_HINTS):
+            return True
+        if bus == "bluetooth":
+            # Une sortie Bluetooth de type casque/écouteurs (A2DP ou HFP) ne
+            # renvoie pas le son dans un micro externe ; on exclut seulement les
+            # enceintes explicitement marquées speaker.
+            if form not in {"speaker", "hifi", "tv", "car"} and "speaker" not in desc:
+                return True
+        if default_sink:
+            return False
+    return False
 
 
 def default_sink_name() -> Optional[str]:
@@ -727,7 +791,7 @@ class HotplugWatcher:
     """Surveille les changements de cartes/sources et prévient l'appelant
     (avec un anti-rebond) sans jamais faire planter l'app si pactl manque."""
 
-    _RELEVANT = ("card", "source")
+    _RELEVANT = ("card", "source", "sink")
 
     def __init__(self, on_change: Callable[[], None], debounce_s: float = 2.5):
         self._on_change = on_change

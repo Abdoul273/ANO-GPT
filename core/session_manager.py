@@ -38,9 +38,10 @@ from core.live_model_policy import (
 from core.live_speech_config import (
     build_input_transcription_config,
     build_output_transcription_config,
+    build_realtime_input_config,
     live_captions_provider,
-    live_end_silence_ms,
     normalise_live_voice,
+    voice_interrupt_mode,
 )
 from core.conversation_language import detect_language_switch, normalise_conversation_language
 from core.auto_persona import detect_contextual_persona
@@ -334,6 +335,28 @@ class SessionManager:
         event = self._voice_change_event
         if self._loop and self._loop.is_running() and event is not None:
             self._loop.call_soon_threadsafe(event.set)
+
+    def _on_interrupt_mode_change(self, mode: str) -> str:
+        """Change le mode d'interruption vocale à chaud (micro + session Live)."""
+        from memory.config_manager import save_voice_interrupt_mode
+
+        saved = save_voice_interrupt_mode(mode)
+        labels = {
+            "full_duplex": "Naturelle (full-duplex Gemini Live)",
+            "keywords": "Mots-clés locaux (« Ano stop », « écoute »)",
+            "manual": "Manuel (bouton Arrêter / Échap uniquement)",
+        }
+        self.ui.write_log(
+            f"SYS : interruption vocale → {labels.get(saved, saved)} — application en cours."
+        )
+        mic_reopen = getattr(self, "_mic_reopen_evt", None)
+        if mic_reopen is not None:
+            mic_reopen.set()
+        self._voice_reconnect_requested = True
+        event = getattr(self, "_voice_change_event", None)
+        if self._loop and self._loop.is_running() and event is not None:
+            self._loop.call_soon_threadsafe(event.set)
+        return saved
 
     def _try_switch_conversation_language(self, text: str) -> bool:
         """Applique une demande explicite et reconstruit la session Live.
@@ -1291,19 +1314,19 @@ class SessionManager:
                     sliding_window=types.SlidingWindow(),
                 ) if self._context_compression_enabled else None
             ),
-            # Pipeline Mark-LII : Gemini Live reçoit le PCM brut et son VAD
-            # serveur gère les bornes de tour. Aucun activity_start/end client.
-            # Le VAD serveur garde ses valeurs par défaut comme Mark-LIV,
-            # sauf durée de silence demandée explicitement par l'utilisateur.
-            realtime_input_config=types.RealtimeInputConfig(
-                automatic_activity_detection=types.AutomaticActivityDetection(
-                    silence_duration_ms=live_end_silence_ms(_cfg),
+            # Mode d'interruption natif Gemini Live :
+            # - full_duplex (PipeWire WebRTC AEC3 ou casque) → START_OF_ACTIVITY_INTERRUPTS :
+            #   parler coupe immédiatement la génération en cours et lance le nouveau tour.
+            # - keywords / manual / repli half-duplex → NO_INTERRUPTION.
+            realtime_input_config=build_realtime_input_config(
+                _cfg,
+                full_duplex_active=(
+                    bool(self._full_duplex_active)
+                    if getattr(self, "_full_duplex_active", None) is not None
+                    else voice_interrupt_mode(_cfg) == "full_duplex"
                 ),
-                # Par défaut, toute activité captée par le VAD serveur coupe la
-                # génération : ANO disait « Bonjour, Monsieur. » puis se taisait
-                # alors que la transcription de la phrase entière s'affichait.
-                # Seuls Échap, le bouton Arrêter ou un mot-clé local coupent.
-                activity_handling=types.ActivityHandling.NO_INTERRUPTION,
+                headphones=bool(getattr(self, "_headphones_active", False)),
+                types_module=types,
             ),
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
@@ -1343,13 +1366,34 @@ class SessionManager:
                              and time.monotonic() - captured_at > 1.0)
                     muted = (msg.get("_audio_source", "pc") != "phone"
                              and getattr(getattr(self, "ui", None), "muted", False))
-                    if (stale or muted or getattr(self, "_is_speaking", False)
-                            or (getattr(self, "_turn_submit_lock", None) is not None
-                                and self._turn_submit_lock.locked())
-                            or (getattr(self, "_model_turn_active", False)
-                                and not getattr(self, "_interrupted", False))
-                            or getattr(self, "_interrupted", False)
-                            or msg.get("_audio_epoch", epoch) != epoch):
+                    full_duplex = bool(getattr(self, "_full_duplex_active", False))
+                    speaking_now = bool(getattr(self, "_is_speaking", False))
+                    model_active = bool(getattr(self, "_model_turn_active", False))
+                    interrupted_now = bool(getattr(self, "_interrupted", False))
+                    submit_locked = bool(
+                        getattr(self, "_turn_submit_lock", None) is not None
+                        and self._turn_submit_lock.locked()
+                    )
+                    if full_duplex:
+                        # En full-duplex (WebRTC AEC3 ou casque), le PCM micro
+                        # nettoyé continue d'alimenter Gemini Live pendant la
+                        # parole pour permettre le barge-in natif instantané.
+                        if (
+                            stale
+                            or muted
+                            or interrupted_now
+                            or (submit_locked and not speaking_now and not model_active)
+                        ):
+                            continue
+                    elif (
+                        stale
+                        or muted
+                        or speaking_now
+                        or submit_locked
+                        or (model_active and not interrupted_now)
+                        or interrupted_now
+                        or msg.get("_audio_epoch", epoch) != epoch
+                    ):
                         continue
                     if captions is not None:
                         captions.push(msg)
@@ -1392,6 +1436,53 @@ class SessionManager:
         _pcm_rate = RECEIVE_SAMPLE_RATE * CHANNELS * 2
         tstat = {"rx": 0, "drop": 0, "enq": 0, "silence": 0, "events": []}
         silence_compactor = PcmSilenceCompactor()
+        cancelled_tool_ids: set[str] = set()
+        tool_dispatch_tasks: set[asyncio.Task] = set()
+        phantom_interrupts = 0
+        awaiting_interrupt_transcript = False
+
+        async def _run_tool_call_turn(calls_list, active_session, skip_announce: bool = False) -> None:
+            if skip_announce:
+                fn_responses = await self._execute_tool_batch(calls_list)
+                remaining = [
+                    r for r in (fn_responses or ())
+                    if str(getattr(r, "id", "") or "") not in cancelled_tool_ids
+                ]
+                if remaining and getattr(self, "session", None) is active_session:
+                    await active_session.send_tool_response(function_responses=remaining)
+                return
+
+            self._turn_tool_calls = getattr(self, "_turn_tool_calls", 0) + len(calls_list or [])
+            evidence = getattr(self, "_turn_tool_evidence", None)
+            if evidence is None:
+                evidence = self._turn_tool_evidence = []
+            evidence.extend((fc.name, dict(fc.args or {})) for fc in calls_list)
+            for fc in calls_list:
+                self.thought_streamer.feed_tool_start(
+                    getattr(fc, "name", "action"),
+                    getattr(fc, "args", None),
+                )
+            try:
+                fn_responses = await self._execute_tool_batch(calls_list)
+            finally:
+                # Même si le lot plante ou est annulé : sans cela, « Synthèse
+                # des résultats… » resterait affiché indéfiniment.
+                for fc in calls_list:
+                    self.thought_streamer.feed_tool_end(
+                        getattr(fc, "name", "action")
+                    )
+            remaining = [
+                r for r in (fn_responses or ())
+                if str(getattr(r, "id", "") or "") not in cancelled_tool_ids
+            ]
+            if not remaining or getattr(self, "session", None) is not active_session:
+                return
+            if not self._interrupted and not getattr(self, "_noise_turn", False):
+                await active_session.send_tool_response(function_responses=remaining)
+                self._awaiting_server_since = time.monotonic()
+            else:
+                await active_session.send_tool_response(function_responses=remaining)
+            self._live_user_text = ""
 
         try:
             while True:
@@ -1399,6 +1490,32 @@ class SessionManager:
                     self._last_server_message_at = time.monotonic()
                     if response.tool_call is not None:
                         self._awaiting_server_since = 0.0
+
+                    # Annulation d'outils en vol (l'utilisateur a interrompu
+                    # pendant qu'un outil s'exécutait — protocole Gemini Live).
+                    cancellation = getattr(response, "tool_call_cancellation", None)
+                    if cancellation is not None:
+                        ids = {
+                            str(cid)
+                            for cid in (getattr(cancellation, "ids", None) or ())
+                            if cid
+                        }
+                        if ids:
+                            cancelled_tool_ids.update(ids)
+                            # Garde le set borné sur de très longues sessions.
+                            if len(cancelled_tool_ids) > 128:
+                                cancelled_tool_ids.clear()
+                                cancelled_tool_ids.update(ids)
+                            cancel_fn = getattr(self, "_cancel_tool_calls", None)
+                            if callable(cancel_fn):
+                                cancel_fn(ids)
+                            try:
+                                self.thought_streamer.interrupt()
+                            except Exception:
+                                pass
+                            self.ui.write_log(
+                                "SYS : action précédente annulée suite à ton interruption."
+                            )
 
                     # Reprise : le serveur renouvelle sa poignée en cours de
                     # route. C'est le seul moment où on peut la saisir.
@@ -1491,18 +1608,45 @@ class SessionManager:
                                     if t_txt:
                                         self.thought_streamer.feed_thought_token(t_txt, source="gemini_thinking")
 
-                        # Gemini signale qu'une nouvelle activité a coupé sa
-                        # génération. Ce n'est pas un ordre utilisateur : seuls
-                        # Échap, le bouton Arrêter, ou un mot-clé local (ano /
-                        # stop / arrête-toi / écoute) ont le droit d'interrompre.
-                        # Un « interrupted » serveur issu d'un bruit ou d'une
-                        # hallucination STT est ignoré.
+                        # Interruption native Gemini Live :
+                        # - En full-duplex (AEC3 / casque), Gemini Live a détecté
+                        #   la voix de l'utilisateur et coupé sa génération : on
+                        #   stoppe aussitôt la sortie audio locale (< 40 ms), on
+                        #   oublie la réponse coupée et on reste grand ouvert
+                        #   pour la nouvelle demande.
+                        # - En half-duplex / manuel, seuls Échap, Arrêter ou un
+                        #   mot-clé local interrompent ; un interrupted serveur
+                        #   isolé est ignoré.
                         if getattr(sc, "interrupted", False):
                             tstat["events"].append("server_interrupted")
-                            # Le serveur a lui-même coupé le tour précédent :
-                            # ce qui suit appartient à un nouveau tour.
                             self._end_discarded_turn()
-                            if self._interrupted:
+                            if getattr(self, "_full_duplex_active", False):
+                                handler = getattr(self, "handle_server_interrupted", None)
+                                if callable(handler):
+                                    handler()
+                                else:
+                                    self._model_turn_active = False
+                                    self._is_thinking = False
+                                    self._audio_turn_active = False
+                                    self._clear_interrupted()
+                                out_buf = []
+                                _speaking_started = False
+                                tstat = {"rx": 0, "drop": 0, "enq": 0, "silence": 0, "events": []}
+                                if awaiting_interrupt_transcript:
+                                    phantom_interrupts += 1
+                                    if (
+                                        phantom_interrupts >= 3
+                                        and not getattr(self, "_headphones_active", False)
+                                    ):
+                                        self.ui.write_log(
+                                            "SYS : plusieurs coupures sans voix détectée "
+                                            "(écho résiduel des haut-parleurs) — baisse un peu le "
+                                            "volume ou utilise un casque pour une précision parfaite."
+                                        )
+                                        phantom_interrupts = 0
+                                awaiting_interrupt_transcript = True
+                                self.ui.write_log("SYS : interrompu — je t'écoute.")
+                            elif self._interrupted:
                                 # L'utilisateur avait cliqué « Interrompre »
                                 # puis reparlé : le serveur confirme que le
                                 # tour coupé est fini. Sans cette remise à
@@ -1521,9 +1665,7 @@ class SessionManager:
                         if (not self.discard_model_audio()) and sc.output_transcription and sc.output_transcription.text:
                             self._awaiting_server_since = time.monotonic()
                             self.thought_streamer.on_speaking_start()
-                            # Certains tours texte n'ont pas de PCM sortant :
-                            # leur transcription de sortie confirme tout aussi
-                            # bien que la demande a commencé à être traitée.
+                            # Transcription sans PCM = demande bien prise en charge.
                             self._live_user_text = ""
                             if not self._model_turn_active:
                                 self._clear_interrupted()
@@ -1547,6 +1689,8 @@ class SessionManager:
                         if sc.input_transcription and sc.input_transcription.text:
                             txt = _clean_transcript(sc.input_transcription.text)
                             if txt and (not in_buf or in_buf[-1] != txt):
+                                awaiting_interrupt_transcript = False
+                                phantom_interrupts = 0
                                 # Les sous-titres instantanés s'effacent : la
                                 # transcription de Live prend l'écran.
                                 captions = getattr(self, "_live_captions", None)
@@ -1820,50 +1964,23 @@ class SessionManager:
                                 self._fallback_after_bad_voice(full_out)
 
                     if response.tool_call:
-                        if self._interrupted or getattr(self, "_noise_turn", False):
-                            calls = getattr(response.tool_call, "function_calls", []) or []
-                            fn_responses = await self._execute_tool_batch(calls)
-                            if fn_responses:
-                                await self.session.send_tool_response(
-                                    function_responses=fn_responses
-                                )
+                        calls = list(getattr(response.tool_call, "function_calls", []) or ())
+                        if not calls:
                             continue
-                        calls = getattr(response.tool_call, "function_calls", [])
-                        self._turn_tool_calls = getattr(self, "_turn_tool_calls", 0) + len(calls or [])
-                        evidence = getattr(self, "_turn_tool_evidence", None)
-                        if evidence is None:
-                            evidence = self._turn_tool_evidence = []
-                        evidence.extend((fc.name, dict(fc.args or {})) for fc in calls)
-                        for fc in calls:
-                            self.thought_streamer.feed_tool_start(
-                                getattr(fc, "name", "action"),
-                                getattr(fc, "args", None),
-                            )
-                        try:
-                            fn_responses = await self._execute_tool_batch(
-                                response.tool_call.function_calls
-                            )
-                        finally:
-                            # Même si le lot plante : sans cela, « Synthèse
-                            # des résultats… » resterait affiché indéfiniment.
-                            for fc in calls:
-                                self.thought_streamer.feed_tool_end(
-                                    getattr(fc, "name", "action")
-                                )
-                        if not self._interrupted and not getattr(self, "_noise_turn", False):
-                            await self.session.send_tool_response(
-                                function_responses=fn_responses
-                            )
-                            self._awaiting_server_since = time.monotonic()
-                        elif fn_responses:
-                            await self.session.send_tool_response(
-                                function_responses=fn_responses
-                            )
-                        # La demande a été EXÉCUTÉE (photo prise, message
-                        # envoyé…) : une reconnexion ne doit plus la rejouer,
-                        # sinon l'outil repart une seconde fois et le modèle
-                        # commente la deuxième photo au lieu de la première.
-                        self._live_user_text = ""
+                        skip_announce = bool(
+                            self._interrupted or getattr(self, "_noise_turn", False)
+                        )
+                        # Exécution en tâche enfant : la boucle receive() reste
+                        # libre d'écouter immédiatement tool_call_cancellation
+                        # ou sc.interrupted si l'utilisateur coupe la parole
+                        # pendant l'exécution d'un outil.
+                        dispatch_task = spawn_logged(
+                            _run_tool_call_turn(calls, self.session, skip_announce=skip_announce),
+                            name="live-tool-dispatch",
+                            ui=self.ui,
+                        )
+                        tool_dispatch_tasks.add(dispatch_task)
+                        dispatch_task.add_done_callback(tool_dispatch_tasks.discard)
         except Exception as e:
             print(f"[JARVIS] ❌ Recv: {e}")
             if hasattr(self, "reset_audio_and_turn_state"):
@@ -1878,6 +1995,10 @@ class SessionManager:
                 print(f"[JARVIS] Derniers envois Live : {summary}")
             traceback.print_exc()
             raise
+        finally:
+            for t in tuple(tool_dispatch_tasks):
+                if not t.done():
+                    t.cancel()
     async def _resend_unanswered(self) -> None:
         """Repose la ou les questions perdues avec la connexion précédente.
 

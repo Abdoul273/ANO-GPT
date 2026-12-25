@@ -47,20 +47,38 @@ import numpy as np
 
 from core import audio_router
 from core.barge_in import InterruptPhraseDetector, LocalBargeInListener, hold_live_audio
-from core.live_speech_config import full_duplex_aec_is_validated
+from core.live_speech_config import (
+    full_duplex_aec_is_validated,
+    voice_interrupt_mode,
+)
+
+# Sérialise la courte fenêtre où PULSE_SOURCE / PULSE_SINK sont posés autour
+# de l'ouverture d'un flux PortAudio pour cibler anogpt_mic_aec / anogpt_speaker_aec.
+_PULSE_ENV_LOCK = threading.Lock()
+
+
+def active_voice_interrupt_mode() -> str:
+    """Mode d'interruption vocale configuré : full_duplex | keywords | manual."""
+    try:
+        from config import get_config
+        return voice_interrupt_mode(get_config())
+    except Exception:
+        return "full_duplex"
 
 
 def barge_in_enabled() -> bool:
     """Faux si l'utilisateur a demandé de ne plus couper ANO en pleine phrase.
 
-    Réglage : ``config/api_keys.json`` → ``"voice_barge_in_enabled": false``.
-    Défaut à vrai (comportement historique) ; le bouton Interrompre et
-    Échap restent actifs dans tous les cas, seule la coupure automatique
-    à la voix (« stop », « écoute »…) est concernée.
+    Réglage : ``config/api_keys.json`` → ``"voice_barge_in_enabled": false`` ou
+    ``"voice_interrupt_mode": "manual"``.
+    Défaut à vrai ; le bouton Interrompre et Échap restent actifs dans tous les cas.
     """
     try:
         from config import get_config
-        return bool(get_config().get("voice_barge_in_enabled", True))
+        cfg = get_config()
+        if "voice_interrupt_mode" in cfg and cfg.get("voice_interrupt_mode") is not None:
+            return voice_interrupt_mode(cfg) != "manual"
+        return bool(cfg.get("voice_barge_in_enabled", True))
     except Exception:
         return True
 
@@ -118,10 +136,100 @@ SEND_SAMPLE_RATE = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE = 1024
 _OUTPUT_SLICE_MS = 20
-_OUTPUT_LATENCY_S = 0.06
-# Réserve au début d'une réponse : absorbe les arrivées en
-# rafales sans ajouter une attente à chaque bloc. Attente bornée et annulable.
-_OUTPUT_PREFILL_S = 0.08
+_OUTPUT_LATENCY_S = 0.04
+# Réserve courte au début d'une réponse : absorbe les rafales réseau tout en
+# gardant le démarrage vocal et la coupure aussi vifs que Gemini Live (< 60 ms).
+_OUTPUT_PREFILL_S = 0.05
+_DUCK_GAIN = 0.18
+_DUCK_HOLD_S = 0.65
+
+
+class _LocalBargeDucker:
+    """Détecteur vocal léger (C pur via webrtcvad) pour ducking préemptif.
+
+    Tourne uniquement sur un flux déjà débarrassé de l'écho (PipeWire WebRTC
+    AEC3 ou casque). Il ne coupe jamais la session lui-même — il baisse
+    simplement la voix de l'assistant à -15 dB en ~120 ms pendant que Gemini
+    Live confirme ``server_content.interrupted``. Un faux positif (bruit
+    parasite) remonte donc silencieusement en 500 ms sans casser la réponse.
+    """
+
+    def __init__(self, sample_rate: int = SEND_SAMPLE_RATE) -> None:
+        self._sr = sample_rate
+        self._vad = None
+        try:
+            import webrtcvad
+            self._vad = webrtcvad.Vad(3)
+        except Exception:
+            self._vad = None
+        self._was_speaking = False
+        self._speaking_elapsed_s = 0.0
+        self._voice_streak_s = 0.0
+
+    def reset(self) -> None:
+        self._was_speaking = False
+        self._speaking_elapsed_s = 0.0
+        self._voice_streak_s = 0.0
+
+    def process(self, samples_int16: np.ndarray, *, speaking: bool, headphones: bool) -> bool:
+        if not speaking or samples_int16.size == 0:
+            self.reset()
+            return False
+        chunk_s = samples_int16.size / float(self._sr)
+        if not self._was_speaking:
+            self._was_speaking = True
+            self._speaking_elapsed_s = 0.0
+            self._voice_streak_s = 0.0
+        self._speaking_elapsed_s += chunk_s
+
+        # Laisser WebRTC AEC converger sur les premières syllabes en haut-parleurs.
+        arm_s = 0.08 if headphones else 0.22
+        if self._speaking_elapsed_s < arm_s:
+            return False
+
+        float_samples = samples_int16.astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(float_samples * float_samples)))
+        rms_floor = 0.015 if headphones else 0.024
+        if rms < rms_floor:
+            self._voice_streak_s = max(0.0, self._voice_streak_s - chunk_s)
+            return False
+
+        speech = True
+        if self._vad is not None:
+            hop = 320  # 20 ms à 16 kHz
+            raw = np.ascontiguousarray(samples_int16, dtype=np.int16)
+            n_frames = raw.size // hop
+            if n_frames > 0:
+                votes = 0
+                for idx in range(n_frames):
+                    frame_bytes = raw[idx * hop:(idx + 1) * hop].tobytes()
+                    try:
+                        if self._vad.is_speech(frame_bytes, self._sr):
+                            votes += 1
+                    except Exception:
+                        break
+                speech = votes >= max(1, (n_frames + 1) // 2)
+
+        if speech:
+            self._voice_streak_s += chunk_s
+        else:
+            self._voice_streak_s = max(0.0, self._voice_streak_s - chunk_s)
+
+        confirm_s = 0.09 if headphones else 0.12
+        return self._voice_streak_s >= confirm_s
+
+
+def _apply_duck_gain(chunk: bytes, start_gain: float, end_gain: float) -> bytes:
+    """Applique une rampe de gain linéaire sans clic audio sur un bloc PCM int16."""
+    if start_gain >= 0.999 and end_gain >= 0.999:
+        return chunk
+    n_bytes = len(chunk) & ~1
+    if n_bytes <= 0:
+        return chunk
+    samples = np.frombuffer(chunk[:n_bytes], dtype=np.int16).astype(np.float32)
+    ramp = np.linspace(start_gain, end_gain, samples.size, dtype=np.float32)
+    scaled = np.clip(samples * ramp, -32768.0, 32767.0).astype(np.int16)
+    return scaled.tobytes() + chunk[n_bytes:]
 
 
 class PcmSilenceCompactor:
@@ -643,6 +751,74 @@ class AudioEngine:
         if self._turn_done_event:
             self._turn_done_event.set()
 
+    def handle_server_interrupted(self) -> None:
+        """Réaction instantanée à ``server_content.interrupted`` en full-duplex.
+
+        Contrairement à ``interrupt()`` manuel (où le serveur continue peut-être
+        d'envoyer l'ancien tour), ici Gemini Live a DÉJÀ coupé sa génération et
+        écoute déjà la nouvelle phrase de l'utilisateur :
+        - coupe la sortie locale immédiatement (< 40 ms) et vide la file PCM ;
+        - ferme les sous-titres et réinitialise le tour coupé ;
+        - NE pose PAS ``_interrupted`` / ``_discard_turn_audio`` et N'incrémente
+          PAS ``_speech_output_epoch`` afin que le PCM utilisateur déjà en vol
+          et la prochaine réponse du modèle passent sans aucune perte.
+        """
+        self._barge_duck_until = 0.0
+        self._model_turn_active = False
+        self._is_thinking = False
+        self._audio_turn_active = False
+        self._audio_turn_pending = False
+        self._interrupted = False
+        self._discard_turn_audio = False
+
+        if hasattr(self, "thought_streamer"):
+            try:
+                self.thought_streamer.interrupt()
+            except Exception:
+                pass
+
+        # Si un tour texte (briefing, rappel, commande écrite) était en train
+        # d'être lu, on le libère aussitôt pour ne pas retenir la nouvelle voix.
+        turn_task = getattr(self, "_active_turn_task", None)
+        if turn_task is not None and not turn_task.done():
+            turn_task.cancel()
+            self._active_turn_task = None
+
+        abort_event = getattr(self, "_audio_abort_event", None)
+        if abort_event is not None:
+            abort_event.set()
+
+        q = getattr(self, "audio_in_queue", None)
+        drained = 0
+        if q is not None:
+            while True:
+                try:
+                    q.get_nowait()
+                    drained += 1
+                except Exception:
+                    break
+        if drained:
+            print(f"[ANO-GPT] ✋ Interruption live — {drained} blocs audio purgés")
+
+        if getattr(self, "_speech_display_open", False):
+            ui = getattr(self, "ui", None)
+            if ui is not None and hasattr(ui, "write_log"):
+                ui.write_log("[INLINE_END]")
+            self._speech_display_open = False
+
+        if hasattr(self, "_reset_speech_sync"):
+            self._reset_speech_sync()
+
+        self.set_speaking(False)
+
+        turn_done = getattr(self, "_turn_done_event", None)
+        if turn_done is not None:
+            turn_done.set()
+
+        ui = getattr(self, "ui", None)
+        if ui is not None and hasattr(ui, "set_state") and not getattr(ui, "muted", False):
+            ui.set_state("LISTENING")
+
     def reset_audio_and_turn_state(self, source: str = "unknown") -> None:
         """Réinitialise complètement l'état du tour et débloque le micro.
 
@@ -777,6 +953,13 @@ class AudioEngine:
                 submit_lock is not None and submit_lock.locked()
             ),
         )
+        if getattr(self, "_full_duplex_active", False) and not jarvis_speaking:
+            # En full-duplex, le micro n'est jamais bloqué par un tour modèle ;
+            # seul le garde-fou voix fantôme (jarvis_speaking sans audio) reste utile.
+            held = bool(
+                getattr(self, "_interrupted", False)
+                or getattr(self, "_noise_turn", False)
+            )
         if not held:
             self._last_model_turn_data_at = 0.0
             return False
@@ -876,6 +1059,11 @@ class AudioEngine:
         if audio_router.set_output_override(device_name or None):
             label = device_name or "sortie système automatique"
             self.ui.write_log(f"SYS : sortie audio sélectionnée — {label}.")
+            # Réarme l'AEC PipeWire et rouvre le flux de sortie sur le nouveau puits.
+            if getattr(self, "_output_reopen_evt", None) is not None:
+                self._output_reopen_evt.set()
+            if getattr(self, "_mic_reopen_evt", None) is not None:
+                self._mic_reopen_evt.set()
             return True
         else:
             self.ui.write_log("ERR : sortie audio indisponible ; choix précédent conservé.")
@@ -1817,20 +2005,29 @@ class AudioEngine:
             audio_router.disable_echo_cancel()
 
     async def _listen_audio(self):
-        """Capture Mark-LII : PCM brut directement vers Gemini Live.
+        """Capture temps réel vers Gemini Live : full-duplex WebRTC AEC3 ou repli half-duplex.
 
-        Aucun VAD local, pré-roll, AEC, Vosk, wake word ou seconde passe STT
-        ne participe à ce chemin.  Gemini Live reçoit le flux microphone et
-        décide lui-même des tours et de la transcription, comme Mark-LII.
-        Le seul verrou local est volontairement strict : pendant la sortie de
-        l'assistant, aucun octet ne quitte le micro (half-duplex).
+        * **Mode ``full_duplex`` (défaut, style Gemini Live / Antigravity Live)** :
+          - Sur casque/écouteurs : micro matériel direct, ouvert en permanence.
+          - Sur haut-parleurs : PipeWire ``module-echo-cancel`` (WebRTC AEC3 C++,
+            hors GIL) soustrait la voix d'ANO en temps réel ; ``InputStream`` lit
+            ``anogpt_mic_aec`` et ``_play_audio`` écrit dans ``anogpt_speaker_aec``.
+          - Le flux PCM nettoyé reste ouvert pendant la parole : Gemini Live
+            reçoit immédiatement ta voix, coupe sa génération (``sc.interrupted``)
+            et traite ta nouvelle demande sans perdre la première syllabe. Un
+            ducking local doux (-15 dB en ~120 ms) abaisse la voix dès que tu
+            commences à parler.
+        * **Mode ``keywords``** : half-duplex + Vosk local (« Ano stop », « écoute »).
+        * **Mode ``manual``** : half-duplex strict (bouton Arrêter / Échap uniquement).
         """
-        print("[ANO-GPT] 🎤 Capture Mark-LII active — PCM direct vers Gemini Live")
+        print("[ANO-GPT] 🎤 Capture vocale Live démarrée")
         loop = asyncio.get_running_loop()
         self._preprocessor = None
         self._noise_suppressor = None
         self._wake = None
         self._duplex_filter = None
+        self._barge_duck_until = 0.0
+        ducker = _LocalBargeDucker(SEND_SAMPLE_RATE)
 
         # Pendant une lecture musique, le flux ne doit *jamais* atteindre
         # Gemini : seules les trames brutes sont proposées à Porcupine. Il ne
@@ -1874,6 +2071,7 @@ class AudioEngine:
         reopen = threading.Event()
         self._mic_reopen_evt = reopen
         stop_quiet = {"n": 0}
+        route_state = {"raw_source": None, "default_sink": None}
 
         def callback(indata, _frames, _time_info, status):
             nonlocal music_gate_visible, music_wake_pending
@@ -1881,6 +2079,7 @@ class AudioEngine:
                 if getattr(status, "input_overflow", False):
                     self._audio_drop_count = getattr(self, "_audio_drop_count", 0) + 1
                 if self.ui.muted or getattr(self, "_phone_active", False):
+                    ducker.reset()
                     return
                 samples = indata[:, 0] if getattr(indata, "ndim", 1) > 1 else indata
                 # Le verrou est intentionnellement placé avant tout envoi vers
@@ -1892,6 +2091,7 @@ class AudioEngine:
                 # laisserait l'utilisateur sans aucune façon vocale de revenir.
                 if (getattr(detector, "available", False)
                         and (_music_is_playing() or music_wake_pending)):
+                    ducker.reset()
                     if not music_gate_visible:
                         music_gate_visible = True
                         loop.call_soon_threadsafe(
@@ -1910,21 +2110,44 @@ class AudioEngine:
                 if music_gate_visible:
                     music_gate_visible = False
                     loop.call_soon_threadsafe(self.ui.set_state, "LISTENING")
+
                 with self._speaking_lock:
                     speaking = self._is_speaking
-                # Invariant du projet : la voix d'ANO ne doit jamais rentrer
-                # dans le modèle. C'est exactement le callback half-duplex de
-                # Mark-LII, sans traitement audio dans le thread PortAudio.
+
+                full_duplex = bool(getattr(self, "_full_duplex_active", False))
                 interrupted = bool(getattr(self, "_interrupted", False))
                 submit_lock = getattr(self, "_turn_submit_lock", None)
-                if speaking or (
-                    (getattr(self, "_model_turn_active", False) or getattr(self, "_is_thinking", False))
-                    and not interrupted
-                ) or (submit_lock is not None and submit_lock.locked()):
-                    return
-                # « Stop » vient d'être dit : ce mot-là ne doit pas partir au
-                # modèle (il répondrait « d'accord »). On jette le son jusqu'à
-                # ~400 ms de calme, puis le micro repart normalement.
+                text_locked = bool(submit_lock is not None and submit_lock.locked())
+                model_active = bool(getattr(self, "_model_turn_active", False))
+                thinking = bool(getattr(self, "_is_thinking", False))
+
+                if full_duplex:
+                    # En full-duplex (WebRTC AEC3 ou casque), le micro reste
+                    # OUVERT pendant la parole et la réflexion : seul le bref
+                    # instant pré-réponse d'un envoi texte (avant que le modèle
+                    # n'entame son tour) ou une coupure manuelle reste filtré.
+                    if interrupted or (text_locked and not speaking and not model_active):
+                        ducker.reset()
+                        return
+                    if speaking:
+                        if ducker.process(
+                            samples,
+                            speaking=True,
+                            headphones=bool(getattr(self, "_headphones_active", False)),
+                        ):
+                            self._barge_duck_until = time.monotonic() + _DUCK_HOLD_S
+                    else:
+                        ducker.reset()
+                else:
+                    ducker.reset()
+                    # Repli half-duplex sûr : sans AEC ni casque, la voix d'ANO
+                    # ne doit jamais rentrer dans le modèle.
+                    if speaking or ((model_active or thinking) and not interrupted) or text_locked:
+                        return
+
+                # « Stop » vient d'être dit en mode mots-clés : ce mot-là ne
+                # doit pas partir au modèle. On jette le son jusqu'à ~400 ms de
+                # calme, puis le micro repart normalement.
                 stop_event = getattr(self, "_barge_stop_event", None)
                 if stop_event is not None and stop_event.is_set():
                     rms_raw = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2))) if samples.size else 0.0
@@ -1936,58 +2159,169 @@ class AudioEngine:
                         stop_quiet["n"] = 0
                         stop_event.clear()
                     return
+
                 data = indata.tobytes()
                 loop.call_soon_threadsafe(
                     self._enqueue_out,
                     {"data": data, "mime_type": "audio/pcm;rate=16000"},
                 )
-                try:
-                    rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2))) if samples.size else 0.0
-                    self.ui.set_volume(min(1.0, rms * 8.0))
-                    self.ui.feed_audio_spectrum(data, SEND_SAMPLE_RATE, False)
-                except Exception:
-                    pass
-            except Exception as exc:
-                print(f"[ANO-GPT] ⚠️ Callback micro Mark-LII : {exc}")
-
-        while True:
-            reopen.clear()
-            # Conserve le sélecteur de micro de l'interface sans conserver le
-            # routeur/VAD de l'ancien pipeline.
-            try:
-                chosen = audio_router.refresh_and_apply()
-                if getattr(chosen, "device", None):
-                    self.ui.write_log(f"MIC : {audio_router.describe(chosen)}")
-            except Exception as exc:
-                print(f"[ANO-GPT] ⚠️ Politique micro : {exc}")
-            device = audio_router.portaudio_input_device(sd)
-            raw_name = None
-            try:
-                raw_name = chosen.device.name if getattr(chosen, "device", None) else None
-            except Exception:
-                raw_name = None
-            try:
-                with sd.InputStream(
-                    samplerate=SEND_SAMPLE_RATE,
-                    channels=CHANNELS,
-                    dtype="int16",
-                    blocksize=CHUNK_SIZE,
-                    callback=callback,
-                    device=device,
-                    latency="high",
-                ):
-                    print("[ANO-GPT] 🎤 Flux micro Mark-LII ouvert (16 kHz mono PCM)")
-                    self._start_barge_in(raw_name, loop)
+                # Ne pas écraser l'animation de l'orbe pendant qu'ANO parle.
+                if not speaking:
                     try:
+                        rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2))) if samples.size else 0.0
+                        self.ui.set_volume(min(1.0, rms * 8.0))
+                        self.ui.feed_audio_spectrum(data, SEND_SAMPLE_RATE, False)
+                    except Exception:
+                        pass
+            except Exception as exc:
+                print(f"[ANO-GPT] ⚠️ Callback micro : {exc}")
+
+        def _on_hotplug() -> None:
+            try:
+                candidate = audio_router.probe_choice()
+                new_source = candidate.device.name if candidate.device else None
+                new_sink = audio_router.default_sink_name()
+                if (
+                    new_source == route_state["raw_source"]
+                    and new_sink == route_state["default_sink"]
+                ):
+                    return
+                loop.call_soon_threadsafe(reopen.set)
+            except Exception:
+                pass
+
+        watcher = audio_router.HotplugWatcher(on_change=_on_hotplug)
+        watcher.start()
+
+        try:
+            while True:
+                reopen.clear()
+                ducker.reset()
+                self._barge_duck_until = 0.0
+                # Re-sélectionne le micro matériel et nettoie d'éventuels
+                # modules AEC orphelins avant de réarmer la chaîne.
+                chosen = None
+                try:
+                    chosen = audio_router.refresh_and_apply()
+                    if getattr(chosen, "device", None):
+                        self.ui.write_log(f"MIC : {audio_router.describe(chosen)}")
+                except Exception as exc:
+                    print(f"[ANO-GPT] ⚠️ Politique micro : {exc}")
+
+                raw_name = chosen.device.name if getattr(chosen, "device", None) else None
+                sink_name = audio_router.default_sink_name()
+                route_state["raw_source"] = raw_name
+                route_state["default_sink"] = sink_name
+
+                mode = active_voice_interrupt_mode()
+                prev_full_duplex = getattr(self, "_full_duplex_active", None)
+                prev_headphones = getattr(self, "_headphones_active", None)
+
+                aec_source = None
+                use_full_duplex = False
+                headphones = False
+
+                if mode == "full_duplex" and raw_name:
+                    headphones = audio_router.is_headphones_output()
+                    if headphones:
+                        use_full_duplex = True
+                    else:
+                        aec_source = audio_router.enable_echo_cancel(raw_name, sink_name)
+                        if aec_source:
+                            use_full_duplex = True
+                        else:
+                            self.ui.write_log(
+                                "SYS : AEC PipeWire indisponible — repli temporaire en half-duplex."
+                            )
+
+                self._full_duplex_active = use_full_duplex
+                self._headphones_active = headphones
+
+                # Si la sortie audio était déjà ouverte sur un autre puits, la
+                # forcer à rouvrir immédiatement sur anogpt_speaker_aec (ou le
+                # puits natif si casque) pour garantir la référence AEC dès le
+                # premier échantillon.
+                out_reopen = getattr(self, "_output_reopen_evt", None)
+                if out_reopen is not None:
+                    out_reopen.set()
+                if aec_source:
+                    audio_router.route_own_playback_to_aec()
+
+                # Si l'état full-duplex ou casque change en cours de session
+                # (ex : branchement casque ou bascule AEC), reconstruire la
+                # config Live pour synchroniser ActivityHandling / sensibilité.
+                if (
+                    prev_full_duplex is not None
+                    and (prev_full_duplex != use_full_duplex or prev_headphones != headphones)
+                    and getattr(self, "session", None) is not None
+                ):
+                    self._voice_reconnect_requested = True
+                    v_evt = getattr(self, "_voice_change_event", None)
+                    if v_evt is not None:
+                        loop.call_soon_threadsafe(v_evt.set)
+
+                device = audio_router.portaudio_input_device(sd)
+                try:
+                    with _PULSE_ENV_LOCK:
+                        prev_pulse_source = os.environ.get("PULSE_SOURCE")
+                        if aec_source:
+                            os.environ["PULSE_SOURCE"] = aec_source
+                        try:
+                            stream = sd.InputStream(
+                                samplerate=SEND_SAMPLE_RATE,
+                                channels=CHANNELS,
+                                dtype="int16",
+                                blocksize=CHUNK_SIZE,
+                                callback=callback,
+                                device=device,
+                                latency="high",
+                            )
+                            stream.start()
+                        finally:
+                            if aec_source:
+                                if prev_pulse_source is None:
+                                    os.environ.pop("PULSE_SOURCE", None)
+                                else:
+                                    os.environ["PULSE_SOURCE"] = prev_pulse_source
+
+                    try:
+                        if use_full_duplex:
+                            label = "casque détecté" if headphones else "WebRTC AEC3 PipeWire"
+                            print(f"[ANO-GPT] 🎙️ Full-duplex actif ({label}) — interruption naturelle Gemini Live")
+                            self.ui.write_log(
+                                f"SYS : écoute full-duplex active ({label}) — parle quand tu veux pour interrompre ANO."
+                            )
+                        elif mode == "keywords" or (mode == "full_duplex" and not use_full_duplex):
+                            print("[ANO-GPT] 🎤 Flux micro half-duplex ouvert (mots-clés locaux)")
+                            self._start_barge_in(raw_name, loop)
+                        else:
+                            print("[ANO-GPT] 🎤 Flux micro half-duplex ouvert (interruption manuelle)")
+                            self.ui.write_log(
+                                "SYS : interruption vocale en mode manuel — Échap ou bouton Arrêter."
+                            )
+
                         while not reopen.is_set():
                             await asyncio.sleep(0.2)
                     finally:
+                        try:
+                            stream.stop()
+                            stream.close()
+                        except Exception:
+                            pass
                         self._stop_barge_in()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                print(f"[ANO-GPT] ❌ Micro Mark-LII : {exc}")
-                await asyncio.sleep(2.0)
+                        if aec_source:
+                            audio_router.disable_echo_cancel()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if aec_source:
+                        audio_router.disable_echo_cancel()
+                    print(f"[ANO-GPT] ❌ Micro : {exc}")
+                    await asyncio.sleep(2.0)
+        finally:
+            watcher.stop()
+            self._stop_barge_in()
+            audio_router.disable_echo_cancel()
 
     async def _play_audio(self):
         print("[JARVIS] 🔊 Play started")
@@ -2006,6 +2340,10 @@ class AudioEngine:
         output_channels = CHANNELS
         self._audio_output_underflows = 0
         last_visual_update = 0.0
+        output_reopen_evt = threading.Event()
+        self._output_reopen_evt = output_reopen_evt
+        duck_gain = 1.0
+
         def _prepare_spatial_output():
             # SciPy et la découverte PipeWire peuvent prendre plusieurs secondes
             # à froid : ne jamais les importer sur la boucle de réception Live.
@@ -2014,29 +2352,52 @@ class AudioEngine:
                 return get_spatial_processor(RECEIVE_SAMPLE_RATE)
             return None
 
+        def _create_and_start_output_stream():
+            aec_sink = audio_router.echo_cancel_sink_name()
+            out_dev = audio_router.portaudio_output_device(sd) if aec_sink else None
+            stream_kwargs: dict[str, Any] = {
+                "samplerate": RECEIVE_SAMPLE_RATE,
+                "channels": output_channels,
+                "dtype": "int16",
+                # Laisse PortAudio choisir la taille native. Le bloc fixe
+                # de 1024 ne correspondait pas aux paquets de 1200 frames.
+                "blocksize": 0,
+                # Réserve courte (40 ms) : absorbe la gigue locale ; la coupure
+                # reste très réactive (< 60 ms) sans toucher PortAudio depuis
+                # un autre thread.
+                "latency": _OUTPUT_LATENCY_S,
+            }
+            if out_dev is not None:
+                stream_kwargs["device"] = out_dev
+            if aec_sink:
+                with _PULSE_ENV_LOCK:
+                    prev_sink = os.environ.get("PULSE_SINK")
+                    os.environ["PULSE_SINK"] = aec_sink
+                    try:
+                        candidate = sd.RawOutputStream(**stream_kwargs)
+                        candidate.start()
+                        return candidate
+                    finally:
+                        if prev_sink is None:
+                            os.environ.pop("PULSE_SINK", None)
+                        else:
+                            os.environ["PULSE_SINK"] = prev_sink
+            candidate = sd.RawOutputStream(**stream_kwargs)
+            candidate.start()
+            return candidate
+
         async def _open_stream():
             nonlocal stream, last_output_error
             while stream is None:
                 try:
-                    candidate = sd.RawOutputStream(
-                        samplerate=RECEIVE_SAMPLE_RATE,
-                        channels=output_channels,
-                        dtype="int16",
-                        # Laisse PortAudio choisir la taille native. Le bloc fixe
-                        # de 1024 ne correspondait pas aux paquets de 1200 frames.
-                        blocksize=0,
-                        # Réserve de 60 ms : absorbe la gigue locale ; la coupure
-                        # reste sous un budget nominal de 100 ms sans appeler
-                        # PortAudio de façon concurrente depuis `interrupt()`.
-                        latency=_OUTPUT_LATENCY_S,
+                    # L'ouverture et le démarrage (avec PULSE_SINK=anogpt_speaker_aec
+                    # quand l'AEC PipeWire est actif) garantissent que la
+                    # référence d'annulation d'écho reçoit le 1er échantillon.
+                    candidate = await loop.run_in_executor(
+                        audio_executor, _create_and_start_output_stream
                     )
-                    # Le démarrage d'un périphérique peut bloquer ; il partage
-                    # le worker de sortie, jamais la boucle de réception Live.
-                    await loop.run_in_executor(audio_executor, candidate.start)
                     stream = candidate
-                    # Un flux de sortie (ré)ouvert repart sur le puits par
-                    # défaut : s'il y a une annulation d'écho, il doit passer
-                    # par elle pour que « stop » reste audible.
+                    # Filet de sécurité si le pont PortAudio n'a pas lu PULSE_SINK.
                     if audio_router.echo_cancel_active():
                         loop.run_in_executor(None, audio_router.route_own_playback_to_aec)
                     # PortAudio négocie sa propre latence : le réglage demandé
@@ -2144,6 +2505,10 @@ class AudioEngine:
                 if abort_event is not None and abort_event.is_set():
                     _close_stream(abort=True)
                     abort_event.clear()
+                    duck_gain = 1.0
+                if output_reopen_evt.is_set():
+                    output_reopen_evt.clear()
+                    _close_stream(abort=False)
                 try:
                     chunk = await asyncio.wait_for(
                         self.audio_in_queue.get(),
@@ -2161,6 +2526,7 @@ class AudioEngine:
                         # joué. Le micro ne se rouvre donc jamais sur les 100
                         # dernières ms de la propre voix de l'assistant.
                         _close_stream(abort=False)
+                        duck_gain = 1.0
                         self.set_speaking(False)
                         if self._speech_display_open:
                             while self.speech_text_queue and not self.speech_text_queue.empty():
@@ -2191,6 +2557,23 @@ class AudioEngine:
                 # reprendre la main entre chaque bloc sans course PortAudio.
                 self.set_speaking(True)
                 self._flush_synced_speech_text()
+
+                # Ducking doux (-15 dB) pendant que l'utilisateur commence à
+                # parler en full-duplex, en attendant la coupe serveur.
+                now_duck = time.monotonic()
+                duck_target = (
+                    _DUCK_GAIN
+                    if now_duck < float(getattr(self, "_barge_duck_until", 0.0) or 0.0)
+                    else 1.0
+                )
+                next_gain = (
+                    duck_target
+                    if duck_target < duck_gain
+                    else min(1.0, duck_gain + 0.25)
+                )
+                out_chunk = _apply_duck_gain(chunk, duck_gain, next_gain)
+                duck_gain = next_gain
+
                 # Niveau réel de cette tranche (~20 ms) → l'orbe réagit à ce
                 # qui est effectivement en train de sortir des haut-parleurs,
                 # syllabe par syllabe, au lieu d'un pouls simulé indifférent
@@ -2198,7 +2581,7 @@ class AudioEngine:
                 now_visual = time.monotonic()
                 update_visual = now_visual - last_visual_update >= 0.04
                 try:
-                    samples = np.frombuffer(chunk, dtype=np.int16)
+                    samples = np.frombuffer(out_chunk, dtype=np.int16)
                     if samples.size and update_visual:
                         rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2)))
                         self.ui.set_volume(min(1.0, rms * 5.0))
@@ -2207,11 +2590,11 @@ class AudioEngine:
                 try:
                     try:
                         if update_visual:
-                            self.ui.feed_audio_spectrum(chunk, RECEIVE_SAMPLE_RATE, True)
+                            self.ui.feed_audio_spectrum(out_chunk, RECEIVE_SAMPLE_RATE, True)
                             last_visual_update = now_visual
                     except Exception:
                         pass
-                    underflowed, speaker_reference = await _write_chunk(chunk)
+                    underflowed, speaker_reference = await _write_chunk(out_chunk)
                     # ── AEC : alimenter la référence haut-parleur ──────────
                     # Chaque chunk 24 kHz envoyé aux haut-parleurs sert de
                     # référence à l'AEC pour la soustraction d'écho. On le

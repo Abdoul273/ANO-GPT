@@ -18,7 +18,13 @@ from PyQt6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from core.live_speech_config import DEFAULT_LIVE_VOICE, LIVE_VOICE_OPTIONS, normalise_live_voice
+from core.live_speech_config import (
+    DEFAULT_LIVE_VOICE,
+    LIVE_VOICE_OPTIONS,
+    VOICE_INTERRUPT_MODES,
+    normalise_live_voice,
+    voice_interrupt_mode,
+)
 
 from ui.core.fade_widget import FadeInWidget
 from ui.paths import _read_full_config
@@ -135,19 +141,39 @@ class AudioSettingsOverlay(FadeInWidget):
         outer.addWidget(self._eleven_panel)
         self._sync_provider_controls(provider)
 
+        outer.addWidget(micro_label("Interruption en direct (barge-in)"))
+        self._interrupt_combo = QComboBox()
+        self._interrupt_combo.setMinimumHeight(34)
+        self._interrupt_combo.setFont(QFont("Inter", 9))
+        current_interrupt = voice_interrupt_mode(_read_full_config())
+        interrupt_index = 0
+        for idx, (mode_key, mode_label) in enumerate(VOICE_INTERRUPT_MODES):
+            self._interrupt_combo.addItem(mode_label, userData=mode_key)
+            if mode_key == current_interrupt:
+                interrupt_index = idx
+        self._interrupt_combo.setCurrentIndex(interrupt_index)
+        self._interrupt_combo.activated.connect(self._on_interrupt_mode_selected)
+        outer.addWidget(self._interrupt_combo)
+        self._interrupt_hint = _lbl(
+            "En mode naturel (full-duplex), tu peux couper ANO simplement en parlant "
+            "comme dans Gemini Live : l'écho des haut-parleurs est annulé par WebRTC AEC "
+            "PipeWire (ou désactivé automatiquement sur casque).",
+            7, color=C.TEXT_DIM,
+        )
+        self._interrupt_hint.setWordWrap(True)
+        outer.addWidget(self._interrupt_hint)
+
         outer.addWidget(micro_label("Reconnaissance de votre voix"))
         self._stt_combo = QComboBox()
         self._stt_combo.setMinimumHeight(34)
-        self._stt_combo.addItem("Gemini Transcribe — français, verbatim, haute précision", "gemini")
+        self._stt_combo.addItem("Gemini Live — français, temps réel, full-duplex", "gemini")
         self._stt_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._stt_combo.setCurrentIndex(0)
         self._stt_combo.setEnabled(False)
         outer.addWidget(self._stt_combo)
         self._stt_hint = _lbl(
-            "Gemini Transcribe reçoit la phrase entière, en français et en mode verbatim. "
-            "Seule une transcription finale confirmée peut être exécutée ; "
-            "Pendant la réponse, utilisez Échap ou Arrêter pour interrompre. "
-            "« ANO stop » est disponible si le détecteur local est actif.",
+            "Gemini Live écoute en continu en français. Échap et le bouton Arrêter "
+            "restent toujours disponibles en complément.",
             7, color=C.TEXT_DIM,
         )
         self._stt_hint.setWordWrap(True)
@@ -426,6 +452,20 @@ class AudioSettingsOverlay(FadeInWidget):
                 )
             except Exception as exc:
                 self._voice_hint.setText(f"Impossible de changer la voix : {exc}")
+
+    def _on_interrupt_mode_selected(self, index: int) -> None:
+        mode = self._interrupt_combo.itemData(index)
+        callback = getattr(self._win, "on_interrupt_mode_change", None)
+        if not callback:
+            self._interrupt_hint.setText("Le moteur vocal n’est pas encore connecté à l’interface.")
+            return
+        try:
+            callback(mode)
+            self._interrupt_hint.setText(
+                "Mode d'interruption enregistré — réarmement micro et session Live en cours…"
+            )
+        except Exception as exc:
+            self._interrupt_hint.setText(f"Impossible de changer le mode d'interruption : {exc}")
 
     def _on_sensitivity_changed(self, value: int) -> None:
         if self._win.on_mic_sensitivity_change:

@@ -3015,7 +3015,11 @@ class ToolDispatcher:
         active = getattr(self, "_active_tool_tasks", None)
         if active is None:
             active = self._active_tool_tasks = set()
+        by_id = getattr(self, "_tool_tasks_by_id", None)
+        if by_id is None:
+            by_id = self._tool_tasks_by_id = {}
         started: set[asyncio.Task] = set()
+        started_ids: list[str] = []
 
         def cancelled_responses() -> list[types.FunctionResponse]:
             return [
@@ -3043,12 +3047,17 @@ class ToolDispatcher:
             return resp
 
         def start(fc) -> asyncio.Task:
+            fc_id = str(getattr(fc, "id", "") or "")
             task = asyncio.create_task(
                 run_clean(fc),
                 name=f"live-tool-{str(getattr(fc, 'name', 'unknown'))}",
             )
             started.add(task)
             active.add(task)
+            if fc_id:
+                by_id[fc_id] = task
+                started_ids.append(fc_id)
+                task.add_done_callback(lambda _t, cid=fc_id: by_id.pop(cid, None))
             task.add_done_callback(active.discard)
             return task
 
@@ -3083,7 +3092,20 @@ class ToolDispatcher:
             return cancelled_responses()
         finally:
             active.difference_update(started)
+            for fc_id in started_ids:
+                by_id.pop(fc_id, None)
             self._is_thinking = False
+
+    def _cancel_tool_calls(self, ids: set[str] | list[str]) -> int:
+        """Annule immédiatement les appels d'outils révoqués par ``tool_call_cancellation``."""
+        by_id = getattr(self, "_tool_tasks_by_id", None) or {}
+        cancelled = 0
+        for cid in ids or ():
+            task = by_id.get(str(cid))
+            if task is not None and not task.done():
+                task.cancel()
+                cancelled += 1
+        return cancelled
 
     @staticmethod
     def _compute_deep_research(question: str, context: str = "") -> str:
