@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import concurrent.futures
+import inspect
 import re
 import logging
 import os
@@ -135,100 +136,365 @@ CHANNELS = 1
 SEND_SAMPLE_RATE = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE = 1024
-# Trame native WebRTC / Gemini Live (20 ms à 16 kHz) pour le flux full-duplex :
-# divise la latence d'entrée par ~5 par rapport à CHUNK_SIZE=1024 + latency="high".
+# Trame native WebRTC / Gemini Live (20 ms à 16 kHz) pour le flux full-duplex.
 _LIVE_CHUNK_SIZE = 320
 _OUTPUT_SLICE_MS = 20
 _OUTPUT_LATENCY_S = 0.03
-# Réserve courte au début d'une réponse : absorbe les rafales réseau tout en
-# gardant le démarrage vocal et la coupure aussi vifs que Gemini Live (< 50 ms).
 _OUTPUT_PREFILL_S = 0.04
 _DUCK_GAIN = 0.18
 _DUCK_HOLD_S = 0.65
-_MUTE_HOLD_S = 0.65
+_LOCAL_BARGE_DROP_MAX_S = 1.8
 
 
-class _LocalBargeDucker:
-    """Détecteur vocal ultra-rapide (C pur via webrtcvad) pour barge-in instantané.
+class ContinuousOutputPlayer:
+    """Lecteur PCM 24 kHz persistant sur ``anogpt_speaker_aec``.
 
-    Tourne uniquement sur un flux déjà débarrassé de l'écho (PipeWire WebRTC
-    AEC3 ou casque). Deux niveaux de réaction :
-    - ``"mute"`` (~60 ms de voix confirmée) : silence immédiat des enceintes
-      (0 dB → 0.0) pour éliminer tout double-talk AEC dès la première syllabe.
-    - ``"cut"`` (~240 ms de voix continue) : purge définitive de la lecture
-      locale même si le serveur avait déjà fini sa génération (``turn_complete``
-      déjà reçu) et n'enverra donc jamais ``server_content.interrupted``.
+    Contrairement à une ouverture/fermeture de ``RawOutputStream`` à chaque
+    phrase ou coupure (qui détruisait le ``Sink Input`` PipeWire et faisait
+    perdre sa convergence à WebRTC AEC3), ce lecteur garde le flux ouvert en
+    continu et écrit du silence ``0x00`` entre les phrases :
+    - WebRTC AEC3 reste 100 % verrouillé en permanence ;
+    - ``flush_immediate()`` vide la file en < 0,1 ms avec un fade-out de 5 ms
+      (zéro clic audio, zéro ``abort()``, zéro délai de réouverture) ;
+    - ``speaker_rms_env`` expose en temps réel l'enveloppe acoustique sortante
+      (avec maintien de 180 ms couvrant le temps de vol HP → micro) pour le
+      détecteur de double-talk.
     """
 
-    def __init__(self, sample_rate: int = SEND_SAMPLE_RATE) -> None:
+    def __init__(
+        self,
+        sounddevice,
+        *,
+        samplerate: int = RECEIVE_SAMPLE_RATE,
+        channels: int = CHANNELS,
+        device: str | None = None,
+        aec_sink: str | None = None,
+    ) -> None:
+        self._sd = sounddevice
+        self._samplerate = samplerate
+        self._channels = channels
+        self._device = device
+        self._aec_sink = aec_sink
+        self._block_frames = int(samplerate * _OUTPUT_SLICE_MS / 1000)  # 480 frames = 20 ms
+        self._frame_bytes = channels * 2
+        self._lock = threading.Lock()
+        self._buf = bytearray()
+        self._fade_from: float = 0.0
+        self._need_fade_out: bool = False
+        self._stream = None
+        self.speaker_rms_env: float = 0.0
+        self.played_bytes: int = 0
+        self.underflows: int = 0
+        self.latency: float = _OUTPUT_LATENCY_S
+
+    @property
+    def active(self) -> bool:
+        return self._stream is not None
+
+    def buffered_bytes(self) -> int:
+        with self._lock:
+            return len(self._buf)
+
+    def push(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes:
+            return
+        with self._lock:
+            self._buf.extend(pcm_bytes)
+
+    def flush_immediate(self) -> int:
+        """Coupe immédiatement le son restant (fade-out doux 5 ms, flux maintenu)."""
+        with self._lock:
+            dropped = len(self._buf)
+            self._buf.clear()
+            self._need_fade_out = True
+            return dropped
+
+    def _callback(self, outdata, frames, _time_info, status) -> None:
+        if getattr(status, "output_underflow", False):
+            self.underflows += 1
+        needed = len(outdata)
+        with self._lock:
+            avail = len(self._buf)
+            if avail >= needed:
+                raw = bytes(self._buf[:needed])
+                del self._buf[:needed]
+                self._need_fade_out = False
+            elif avail > 0:
+                raw = bytes(self._buf) + b"\x00" * (needed - avail)
+                self._buf.clear()
+                self._need_fade_out = False
+            else:
+                raw = None
+                fade = self._need_fade_out
+                self._need_fade_out = False
+
+        if raw is not None:
+            outdata[:] = raw
+            self.played_bytes += min(avail, needed)
+            samples = np.frombuffer(raw[:needed & ~1], dtype=np.int16)
+            if samples.size:
+                self._fade_from = float(samples[-1])
+                rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2)))
+                # Attaque instantanée, relâchement ~180 ms (couvre le trajet acoustique HP → micro).
+                self.speaker_rms_env = max(rms, self.speaker_rms_env * 0.80)
+        else:
+            if fade and abs(self._fade_from) > 8.0:
+                n_fade = min(frames, int(self._samplerate * 0.005))  # 5 ms anti-clic
+                ramp = np.linspace(self._fade_from, 0.0, n_fade, dtype=np.float32).astype(np.int16)
+                out_arr = np.zeros(frames * self._channels, dtype=np.int16)
+                if self._channels == 1:
+                    out_arr[:n_fade] = ramp
+                else:
+                    for ch in range(self._channels):
+                        out_arr[ch:n_fade * self._channels:self._channels] = ramp
+                outdata[:] = out_arr.tobytes()
+            else:
+                outdata[:] = b"\x00" * needed
+            self._fade_from = 0.0
+            self.speaker_rms_env *= 0.80
+            if self.speaker_rms_env < 1e-4:
+                self.speaker_rms_env = 0.0
+
+    def start(self) -> None:
+        if self._stream is not None:
+            return
+        kwargs: dict[str, Any] = {
+            "samplerate": self._samplerate,
+            "channels": self._channels,
+            "dtype": "int16",
+            "blocksize": self._block_frames,
+            "latency": "low",
+            "callback": self._callback,
+        }
+        if self._device is not None:
+            kwargs["device"] = self._device
+        if self._aec_sink:
+            with _PULSE_ENV_LOCK:
+                prev_sink = os.environ.get("PULSE_SINK")
+                os.environ["PULSE_SINK"] = self._aec_sink
+                try:
+                    stream = self._sd.RawOutputStream(**kwargs)
+                    stream.start()
+                finally:
+                    if prev_sink is None:
+                        os.environ.pop("PULSE_SINK", None)
+                    else:
+                        os.environ["PULSE_SINK"] = prev_sink
+        else:
+            stream = self._sd.RawOutputStream(**kwargs)
+            stream.start()
+        self._stream = stream
+        try:
+            measured = float(getattr(stream, "latency", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            measured = 0.0
+        self.latency = measured if 0.0 < measured < 0.5 else _OUTPUT_LATENCY_S
+
+    def close(self) -> None:
+        stream, self._stream = self._stream, None
+        with self._lock:
+            self._buf.clear()
+        self.speaker_rms_env = 0.0
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+class _SmartVoiceGate:
+    """Portier vocal adaptatif + Double-Talk Detector (full-duplex AEC3).
+
+    Résout les trois défauts classiques du full-duplex sur PC portable :
+    1. **Silence propre hors parole** : envoie du silence numérique ``0x00``
+       quand personne ne parle (empêche le bruit de ventilateur de créer des
+       tours fantômes ou de geler le VAD serveur Gemini Live pendant 15 s).
+    2. **Pré-roll 360 ms** : dès que la parole s'ouvre (au repos ou en
+       interruption), les 360 dernières ms capturées sont vidées en tête pour
+       préserver intacte la toute première syllabe.
+    3. **Double-Talk Detector adaptatif** : pendant qu'ANO parle sur
+       haut-parleurs, compare le signal AEC à la fois au plancher ambiant
+       (``ambient_rms``) ET à l'enveloppe réelle sortant des haut-parleurs
+       (``speaker_rms_env``). Zéro bégaiement sur l'écho résiduel, coupure
+       franche en 60 ms (casque) / 80 ms (haut-parleurs) sur vraie voix.
+    """
+
+    def __init__(self, sample_rate: int = SEND_SAMPLE_RATE, frame_samples: int = _LIVE_CHUNK_SIZE) -> None:
         self._sr = sample_rate
-        self._vad = None
+        self._frame_samples = frame_samples
+        self._silence_frame = b"\x00" * (frame_samples * 2)
+        self._vad_open = None
+        self._vad_barge = None
         try:
             import webrtcvad
-            self._vad = webrtcvad.Vad(3)
+            self._vad_open = webrtcvad.Vad(2)
+            self._vad_barge = webrtcvad.Vad(3)
         except Exception:
-            self._vad = None
-        self._was_speaking = False
-        self._speaking_elapsed_s = 0.0
-        self._voice_streak_s = 0.0
+            pass
+        # 18 trames × 20 ms = 360 ms de pré-roll permanent
+        self._preroll: collections.deque[bytes] = collections.deque(maxlen=18)
+        self.ambient_rms: float = 0.010
+        self._gate_open: bool = False
+        self._hangover_s: float = 0.0
+        self._open_streak_s: float = 0.0
+        self._barge_streak_s: float = 0.0
+        self._was_speaking: bool = False
+        self._speaking_elapsed_s: float = 0.0
 
     def reset(self) -> None:
+        self._preroll.clear()
+        self._gate_open = False
+        self._hangover_s = 0.0
+        self._open_streak_s = 0.0
+        self._barge_streak_s = 0.0
         self._was_speaking = False
         self._speaking_elapsed_s = 0.0
-        self._voice_streak_s = 0.0
 
-    def detect(self, samples_int16: np.ndarray, *, speaking: bool, headphones: bool) -> str:
-        """Retourne ``""``, ``"mute"`` (silence immédiat) ou ``"cut"`` (purge définitive)."""
-        if not speaking or samples_int16.size == 0:
-            self.reset()
-            return ""
-        chunk_s = samples_int16.size / float(self._sr)
-        if not self._was_speaking:
-            self._was_speaking = True
-            self._speaking_elapsed_s = 0.0
-            self._voice_streak_s = 0.0
-        self._speaking_elapsed_s += chunk_s
+    def _vad_vote(self, vad, raw_int16: np.ndarray) -> bool:
+        if vad is None:
+            return True
+        hop = 320  # 20 ms à 16 kHz
+        n_frames = raw_int16.size // hop
+        if n_frames <= 0:
+            return False
+        votes = 0
+        for idx in range(n_frames):
+            try:
+                if vad.is_speech(raw_int16[idx * hop:(idx + 1) * hop].tobytes(), self._sr):
+                    votes += 1
+            except Exception:
+                return True
+        return votes >= max(1, (n_frames + 1) // 2)
 
-        # Très bref armement anti-transitoire au tout début de la réponse.
-        arm_s = 0.03 if headphones else 0.06
-        if self._speaking_elapsed_s < arm_s:
-            return ""
+    def process_frame(
+        self,
+        samples_int16: np.ndarray,
+        *,
+        speaking: bool,
+        headphones: bool,
+        speaker_rms: float = 0.0,
+    ) -> tuple[list[bytes], bool]:
+        """Traite un bloc micro et retourne ``(trames_pcm_a_envoyer, barge_triggered)``."""
+        if samples_int16.size == 0:
+            return [], False
+        raw = np.ascontiguousarray(samples_int16, dtype=np.int16)
+        raw_bytes = raw.tobytes()
+        chunk_s = raw.size / float(self._sr)
+        silence = self._silence_frame if len(raw_bytes) == len(self._silence_frame) else (b"\x00" * len(raw_bytes))
 
-        float_samples = samples_int16.astype(np.float32) / 32768.0
+        float_samples = raw.astype(np.float32) / 32768.0
         rms = float(np.sqrt(np.mean(float_samples * float_samples)))
-        rms_floor = 0.014 if headphones else 0.020
-        if rms < rms_floor:
-            self._voice_streak_s = max(0.0, self._voice_streak_s - chunk_s * 1.5)
-            return ""
 
-        speech = True
-        if self._vad is not None:
-            hop = 320  # 20 ms à 16 kHz
-            raw = np.ascontiguousarray(samples_int16, dtype=np.int16)
-            n_frames = raw.size // hop
-            if n_frames > 0:
-                votes = 0
-                for idx in range(n_frames):
-                    frame_bytes = raw[idx * hop:(idx + 1) * hop].tobytes()
-                    try:
-                        if self._vad.is_speech(frame_bytes, self._sr):
-                            votes += 1
-                    except Exception:
-                        break
-                speech = votes >= max(1, (n_frames + 1) // 2)
+        if speaking:
+            if not self._was_speaking:
+                self._was_speaking = True
+                self._speaking_elapsed_s = 0.0
+                self._barge_streak_s = 0.0
+                self._open_streak_s = 0.0
+                self._gate_open = False
+                self._hangover_s = 0.0
+            self._speaking_elapsed_s += chunk_s
+            self._preroll.append(raw_bytes)
 
-        if speech:
-            self._voice_streak_s += chunk_s
+            # Court délai initial sur HP pour absorber la toute 1ère attaque acoustique.
+            arm_s = 0.04 if headphones else 0.10
+            if self._speaking_elapsed_s < arm_s:
+                return [silence], False
+
+            if headphones:
+                barge_floor = max(0.020, self.ambient_rms * 2.5)
+                confirm_s = 0.06
+            else:
+                # Double-Talk adaptatif : compare à l'ambiance ET à l'enveloppe HP réelle.
+                barge_floor = max(0.040, self.ambient_rms * 3.0, speaker_rms * 0.28)
+                confirm_s = 0.08
+
+            vad_ok = self._vad_vote(self._vad_barge, raw) if rms >= barge_floor else False
+            if rms >= barge_floor and vad_ok:
+                self._barge_streak_s += chunk_s
+            else:
+                self._barge_streak_s = max(0.0, self._barge_streak_s - chunk_s * 1.5)
+
+            if self._barge_streak_s >= confirm_s:
+                # Barge-in confirmé : ouvre immédiatement le portier avec le pré-roll 360 ms !
+                self._barge_streak_s = 0.0
+                self._was_speaking = False
+                self._gate_open = True
+                self._hangover_s = 0.70
+                out = list(self._preroll)
+                self._preroll.clear()
+                return out, True
+
+            # Tant que le barge-in n'est pas confirmé, aucun écho résiduel ne part.
+            return [silence], False
+
+        # ── Assistant silencieux : écoute normale avec noise-gate adaptatif ──
+        if self._was_speaking:
+            self._was_speaking = False
+            self._barge_streak_s = 0.0
+
+        vad_speech = self._vad_vote(self._vad_open, raw)
+        # Met à jour le plancher ambiant uniquement sur du vrai calme (plafonné à 0.025).
+        if not self._gate_open and not vad_speech and rms < 0.04:
+            self.ambient_rms = min(0.025, max(0.004, self.ambient_rms * 0.96 + rms * 0.04))
+
+        open_floor = max(0.012, self.ambient_rms * 2.1)
+        hold_floor = max(0.008, self.ambient_rms * 1.45)
+
+        if self._gate_open:
+            if (vad_speech and rms >= hold_floor) or rms >= open_floor * 1.35:
+                self._hangover_s = 0.65
+            else:
+                self._hangover_s -= chunk_s
+            if self._hangover_s > 0.0:
+                return [raw_bytes], False
+            self._gate_open = False
+            self._open_streak_s = 0.0
+            self._preroll.clear()
+            self._preroll.append(raw_bytes)
+            return [silence], False
+
+        # Portier fermé : accumule le pré-roll et attend 40 ms de vraie voix.
+        self._preroll.append(raw_bytes)
+        if (vad_speech and rms >= open_floor) or rms >= max(0.032, self.ambient_rms * 3.8):
+            self._open_streak_s += chunk_s
         else:
-            self._voice_streak_s = max(0.0, self._voice_streak_s - chunk_s * 1.5)
+            self._open_streak_s = max(0.0, self._open_streak_s - chunk_s)
 
-        cut_s = 0.18 if headphones else 0.24
-        if self._voice_streak_s >= cut_s:
-            return "cut"
-        mute_s = 0.04 if headphones else 0.06
-        if self._voice_streak_s >= mute_s:
-            return "mute"
-        return ""
+        if self._open_streak_s >= 0.04:
+            self._gate_open = True
+            self._open_streak_s = 0.0
+            self._hangover_s = 0.65
+            out = list(self._preroll)
+            self._preroll.clear()
+            return out, False
+
+        return [silence], False
+
+
+# Alias conservé pour compatibilité des tests existants.
+class _LocalBargeDucker(_SmartVoiceGate):
+    """Façade compatible exposant ``detect()`` et ``process()`` au-dessus de ``_SmartVoiceGate``."""
+
+    def detect(
+        self,
+        samples_int16: np.ndarray,
+        *,
+        speaking: bool,
+        headphones: bool,
+        speaker_rms: float = 0.0,
+    ) -> str:
+        _frames, triggered = self.process_frame(
+            samples_int16,
+            speaking=speaking,
+            headphones=headphones,
+            speaker_rms=speaker_rms,
+        )
+        return "cut" if triggered else ""
 
     def process(self, samples_int16: np.ndarray, *, speaking: bool, headphones: bool) -> bool:
         return bool(self.detect(samples_int16, speaking=speaking, headphones=headphones))
@@ -645,6 +911,11 @@ class AudioEngine:
         """
         if getattr(self, "_interrupted", False):
             return True
+        if getattr(self, "_local_barge_dropping", False):
+            if time.monotonic() - getattr(self, "_local_barge_since", 0.0) > _LOCAL_BARGE_DROP_MAX_S:
+                self._local_barge_dropping = False
+            else:
+                return True
         if not getattr(self, "_discard_turn_audio", False):
             return False
         if time.monotonic() - getattr(self, "_discard_turn_audio_since", 0.0) > self._DISCARD_TURN_MAX_S:
@@ -654,6 +925,7 @@ class AudioEngine:
 
     def _end_discarded_turn(self) -> None:
         self._discard_turn_audio = False
+        self._local_barge_dropping = False
 
     def interrupt(self) -> None:
         """Stop JARVIS mid-speech / mid-thinking: drain queued audio and open mic immediately."""
@@ -705,10 +977,10 @@ class AudioEngine:
             if not task.done():
                 task.cancel()
 
-        # Signale à la boucle de lecture de fermer son tampon dès la fin du petit
-        # bloc courant. Appeler `stream.abort()` depuis un autre thread pendant
-        # `stream.write()` faisait remonter PortAudioError au TaskGroup et
-        # fermait toute l'application.
+        # Signale à la boucle de lecture de couper immédiatement son tampon.
+        player = getattr(self, "_continuous_player", None)
+        if player is not None:
+            player.flush_immediate()
         abort_event = getattr(self, "_audio_abort_event", None)
         if abort_event is not None:
             abort_event.set()
@@ -780,6 +1052,7 @@ class AudioEngine:
         """
         self._barge_duck_until = 0.0
         self._barge_mute_until = 0.0
+        self._local_barge_dropping = False
         self._model_turn_active = False
         self._is_thinking = False
         self._audio_turn_active = False
@@ -800,9 +1073,13 @@ class AudioEngine:
             turn_task.cancel()
             self._active_turn_task = None
 
-        abort_event = getattr(self, "_audio_abort_event", None)
-        if abort_event is not None:
-            abort_event.set()
+        player = getattr(self, "_continuous_player", None)
+        if player is not None:
+            player.flush_immediate()
+        else:
+            abort_event = getattr(self, "_audio_abort_event", None)
+            if abort_event is not None:
+                abort_event.set()
 
         q = getattr(self, "audio_in_queue", None)
         drained = 0
@@ -835,24 +1112,34 @@ class AudioEngine:
         if ui is not None and hasattr(ui, "set_state") and not getattr(ui, "muted", False):
             ui.set_state("LISTENING")
 
-    def stop_local_playback(self) -> None:
+    def stop_local_playback(self, *, drop_in_flight_turn: bool = False) -> None:
         """Coupe immédiatement la lecture audio restante en full-duplex.
 
-        Essentiel quand Gemini Live a déjà fini de générer sa réponse
-        (``turn_complete`` déjà reçu à 5× la vitesse temps réel) mais que la
-        file audio locale contient encore 2 à 4 s de parole à jouer : le serveur
-        n'envoie alors jamais ``sc.interrupted``. Cette coupe rend les enceintes
-        instantanément muettes (< 20 ms) sans toucher à ``_interrupted`` ni à
-        ``_speech_output_epoch``, afin que toute la nouvelle phrase de
-        l'utilisateur arrive claire et entière à Gemini Live.
+        - Si ``ContinuousOutputPlayer`` est actif : vide le ring-buffer en
+          < 0,1 ms avec fade-out de 5 ms sans fermer le flux PipeWire
+          ``anogpt_speaker_aec`` (WebRTC AEC3 reste convergé à 100 %).
+        - Si ``drop_in_flight_turn=True`` et qu'un tour modèle est encore en
+          vol côté serveur, arme ``_local_barge_dropping`` (max 1,8 s) pour
+          jeter les paquets résiduels du tour coupé jusqu'au ``sc.interrupted``
+          ou ``turn_complete``, empêchant toute reprise bégayante de la vieille
+          phrase.
+        - Ne touche JAMAIS à ``_interrupted`` ni à ``_speech_output_epoch`` :
+          le pré-roll 360 ms et toute la nouvelle phrase filent vers Gemini.
         """
         self._barge_duck_until = 0.0
         self._barge_mute_until = 0.0
         self._audio_turn_active = False
+        if drop_in_flight_turn and getattr(self, "_model_turn_active", False):
+            self._local_barge_dropping = True
+            self._local_barge_since = time.monotonic()
 
-        abort_event = getattr(self, "_audio_abort_event", None)
-        if abort_event is not None:
-            abort_event.set()
+        player = getattr(self, "_continuous_player", None)
+        if player is not None:
+            player.flush_immediate()
+        else:
+            abort_event = getattr(self, "_audio_abort_event", None)
+            if abort_event is not None:
+                abort_event.set()
 
         q = getattr(self, "audio_in_queue", None)
         drained = 0
@@ -2094,7 +2381,8 @@ class AudioEngine:
         self._duplex_filter = None
         self._barge_duck_until = 0.0
         self._barge_mute_until = 0.0
-        ducker = _LocalBargeDucker(SEND_SAMPLE_RATE)
+        self._speaker_rms_env = 0.0
+        voice_gate = _SmartVoiceGate(SEND_SAMPLE_RATE, _LIVE_CHUNK_SIZE)
 
         # Pendant une lecture musique, le flux ne doit *jamais* atteindre
         # Gemini : seules les trames brutes sont proposées à Porcupine. Il ne
@@ -2146,7 +2434,7 @@ class AudioEngine:
                 if getattr(status, "input_overflow", False):
                     self._audio_drop_count = getattr(self, "_audio_drop_count", 0) + 1
                 if self.ui.muted or getattr(self, "_phone_active", False):
-                    ducker.reset()
+                    voice_gate.reset()
                     return
                 samples = indata[:, 0] if getattr(indata, "ndim", 1) > 1 else indata
                 # Le verrou est intentionnellement placé avant tout envoi vers
@@ -2158,7 +2446,7 @@ class AudioEngine:
                 # laisserait l'utilisateur sans aucune façon vocale de revenir.
                 if (getattr(detector, "available", False)
                         and (_music_is_playing() or music_wake_pending)):
-                    ducker.reset()
+                    voice_gate.reset()
                     if not music_gate_visible:
                         music_gate_visible = True
                         loop.call_soon_threadsafe(
@@ -2189,39 +2477,49 @@ class AudioEngine:
                 thinking = bool(getattr(self, "_is_thinking", False))
 
                 if full_duplex:
-                    # En full-duplex (WebRTC AEC3 ou casque), le micro reste
-                    # OUVERT pendant la parole et la réflexion : seul le bref
-                    # instant pré-réponse d'un envoi texte (avant que le modèle
-                    # n'entame son tour) ou une coupure manuelle reste filtré.
+                    # En full-duplex (WebRTC AEC3 + sortie continue ou casque),
+                    # _SmartVoiceGate envoie du silence propre 0x00 au repos
+                    # (0 tour fantôme, 0 gel serveur), injecte 360 ms de
+                    # pré-roll dès ta 1ère syllabe, et coupe franchement la
+                    # sortie dès qu'une vraie voix franchit le Double-Talk.
                     if interrupted or (text_locked and not speaking and not model_active):
-                        ducker.reset()
+                        voice_gate.reset()
                         return
-                    if speaking:
-                        action = ducker.detect(
-                            samples,
-                            speaking=True,
-                            headphones=bool(getattr(self, "_headphones_active", False)),
+                    player = getattr(self, "_continuous_player", None)
+                    spk_rms = (
+                        float(getattr(player, "speaker_rms_env", 0.0))
+                        if player is not None
+                        else float(getattr(self, "_speaker_rms_env", 0.0) or 0.0)
+                    )
+                    frames_out, barge_triggered = voice_gate.process_frame(
+                        samples,
+                        speaking=speaking,
+                        headphones=bool(getattr(self, "_headphones_active", False)),
+                        speaker_rms=spk_rms,
+                    )
+                    if barge_triggered:
+                        # Coupure franche et immédiate (fade-out 5 ms, flux
+                        # PipeWire gardé ouvert) + rejet des paquets résiduels
+                        # du vieux tour si le serveur générait encore.
+                        loop.call_soon_threadsafe(
+                            lambda: self.stop_local_playback(drop_in_flight_turn=True)
                         )
-                        if action == "cut" or (action == "mute" and not model_active):
-                            # Coupure immédiate et définitive de la lecture
-                            # locale : silence complet des enceintes (< 20 ms),
-                            # 0 double-talk AEC sur la suite de ta phrase.
-                            ducker.reset()
-                            loop.call_soon_threadsafe(self.stop_local_playback)
-                        elif action == "mute":
-                            # Le serveur génère encore : silence préemptif
-                            # immédiat des enceintes (réversible si faux positif)
-                            # + retour visuel LISTENING instantané.
-                            was_muted = time.monotonic() < float(
-                                getattr(self, "_barge_mute_until", 0.0) or 0.0
-                            )
-                            self._barge_mute_until = time.monotonic() + _MUTE_HOLD_S
-                            if not was_muted:
-                                loop.call_soon_threadsafe(self.ui.set_state, "LISTENING")
-                    else:
-                        ducker.reset()
+                    for frame_bytes in frames_out:
+                        loop.call_soon_threadsafe(
+                            self._enqueue_out,
+                            {"data": frame_bytes, "mime_type": "audio/pcm;rate=16000"},
+                        )
+                    if not speaking or barge_triggered:
+                        try:
+                            rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2))) if samples.size else 0.0
+                            self.ui.set_volume(min(1.0, rms * 8.0))
+                            if frames_out:
+                                self.ui.feed_audio_spectrum(frames_out[-1], SEND_SAMPLE_RATE, False)
+                        except Exception:
+                            pass
+                    return
                 else:
-                    ducker.reset()
+                    voice_gate.reset()
                     # Repli half-duplex sûr : sans AEC ni casque, la voix d'ANO
                     # ne doit jamais rentrer dans le modèle.
                     if speaking or ((model_active or thinking) and not interrupted) or text_locked:
@@ -2278,7 +2576,7 @@ class AudioEngine:
         try:
             while True:
                 reopen.clear()
-                ducker.reset()
+                voice_gate.reset()
                 self._barge_duck_until = 0.0
                 self._barge_mute_until = 0.0
                 # Re-sélectionne le micro matériel et nettoie d'éventuels
@@ -2418,6 +2716,8 @@ class AudioEngine:
             thread_name_prefix="anogpt-audio-output",
         )
         stream = None
+        continuous_player: ContinuousOutputPlayer | None = None
+        self._continuous_player = None
         last_output_error = 0.0
         spatial_processor = None
         output_channels = CHANNELS
@@ -2425,7 +2725,17 @@ class AudioEngine:
         last_visual_update = 0.0
         output_reopen_evt = threading.Event()
         self._output_reopen_evt = output_reopen_evt
-        duck_gain = 1.0
+
+        def _supports_continuous_output() -> bool:
+            try:
+                raw_cls = getattr(sd, "RawOutputStream", None)
+                if not inspect.isclass(raw_cls):
+                    return False
+                return "callback" in inspect.signature(raw_cls.__init__).parameters
+            except Exception:
+                return False
+
+        use_continuous = _supports_continuous_output()
 
         def _prepare_spatial_output():
             # SciPy et la découverte PipeWire peuvent prendre plusieurs secondes
@@ -2434,6 +2744,47 @@ class AudioEngine:
             if spatial_audio_requested():
                 return get_spatial_processor(RECEIVE_SAMPLE_RATE)
             return None
+
+        def _open_continuous_player():
+            aec_sink = audio_router.echo_cancel_sink_name()
+            out_dev = audio_router.portaudio_output_device(sd) if aec_sink else None
+            player = ContinuousOutputPlayer(
+                sd,
+                samplerate=RECEIVE_SAMPLE_RATE,
+                channels=output_channels,
+                device=out_dev,
+                aec_sink=aec_sink,
+            )
+            player.start()
+            return player
+
+        async def _ensure_continuous_player() -> ContinuousOutputPlayer:
+            nonlocal continuous_player, last_output_error
+            while continuous_player is None or not continuous_player.active:
+                try:
+                    player = await loop.run_in_executor(audio_executor, _open_continuous_player)
+                    continuous_player = player
+                    self._continuous_player = player
+                    if audio_router.echo_cancel_active():
+                        loop.run_in_executor(None, audio_router.route_own_playback_to_aec)
+                    self._audio_output_latency = player.latency
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    now = time.monotonic()
+                    if now - last_output_error > 5.0:
+                        last_output_error = now
+                        print(f"[JARVIS] ⚠️ Sortie audio continue indisponible : {exc}")
+                        self.ui.write_log("ERR: sortie audio indisponible — nouvelle tentative...")
+                    await asyncio.sleep(1.0)
+            return continuous_player
+
+        def _close_continuous_player() -> None:
+            nonlocal continuous_player
+            player, continuous_player = continuous_player, None
+            self._continuous_player = None
+            if player is not None:
+                player.close()
 
         def _create_and_start_output_stream():
             aec_sink = audio_router.echo_cancel_sink_name()
@@ -2586,16 +2937,26 @@ class AudioEngine:
             while True:
                 abort_event = getattr(self, "_audio_abort_event", None)
                 if abort_event is not None and abort_event.is_set():
-                    _close_stream(abort=True)
+                    if use_continuous and continuous_player is not None:
+                        continuous_player.flush_immediate()
+                    else:
+                        _close_stream(abort=True)
                     abort_event.clear()
-                    duck_gain = 1.0
                 if output_reopen_evt.is_set():
                     output_reopen_evt.clear()
-                    _close_stream(abort=False)
+                    if use_continuous:
+                        _close_continuous_player()
+                        # Pré-ouvre immédiatement la sortie continue sur le
+                        # nouveau puits (ex: anogpt_speaker_aec) pour que la
+                        # référence WebRTC AEC3 soit déjà convergente avant la
+                        # toute première syllabe.
+                        await _ensure_continuous_player()
+                    else:
+                        _close_stream(abort=False)
                 try:
                     chunk = await asyncio.wait_for(
                         self.audio_in_queue.get(),
-                        timeout=0.1
+                        timeout=0.05 if use_continuous else 0.1
                     )
                     self._last_model_turn_data_at = time.monotonic()
                 except asyncio.TimeoutError:
@@ -2605,11 +2966,18 @@ class AudioEngine:
                         and self._turn_done_event.is_set()
                         and self.audio_in_queue.empty()
                     ):
-                        # stop() attend que le tampon matériel soit réellement
-                        # joué. Le micro ne se rouvre donc jamais sur les 100
-                        # dernières ms de la propre voix de l'assistant.
-                        _close_stream(abort=False)
-                        duck_gain = 1.0
+                        if use_continuous and continuous_player is not None:
+                            # Le flux PipeWire reste OUVERT (silence 0x00) :
+                            # WebRTC AEC3 conserve sa convergence d'une phrase
+                            # à l'autre. On attend juste que la queue interne
+                            # se vide (interrompable immédiatement).
+                            if continuous_player.buffered_bytes() > 0:
+                                continue
+                        else:
+                            # stop() attend que le tampon matériel soit réellement
+                            # joué. Le micro ne se rouvre donc jamais sur les 100
+                            # dernières ms de la propre voix de l'assistant.
+                            _close_stream(abort=False)
                         self.set_speaking(False)
                         if self._speech_display_open:
                             while self.speech_text_queue and not self.speech_text_queue.empty():
@@ -2624,7 +2992,10 @@ class AudioEngine:
                 # lancer PortAudio avec 20 ms puis de le laisser affamé entre
                 # deux paquets réseau. Ne consomme pas la queue : interrupt()
                 # peut toujours la vider sans laisser de PCM local périmé.
-                if stream is None:
+                if (not use_continuous and stream is None) or (
+                    use_continuous
+                    and (continuous_player is None or continuous_player.buffered_bytes() == 0)
+                ):
                     deadline = loop.time() + _OUTPUT_PREFILL_S
                     target_chunks = max(1, int(_OUTPUT_PREFILL_S * 1000 / _OUTPUT_SLICE_MS) - 1)
                     while self.audio_in_queue.qsize() < target_chunks:
@@ -2636,46 +3007,12 @@ class AudioEngine:
                 if abort_event is not None and abort_event.is_set():
                     continue
 
-                # Silence préemptif immédiat (< 20 ms) quand l'utilisateur
-                # commence à parler en full-duplex pendant que le modèle génère
-                # encore : zéro son dans les enceintes → zéro double-talk AEC →
-                # Gemini Live reçoit chaque syllabe claire dès le 1er mot.
-                mute_until = float(getattr(self, "_barge_mute_until", 0.0) or 0.0)
-                if mute_until > time.monotonic():
-                    if stream is not None:
-                        _close_stream(abort=True)
-                    while (
-                        time.monotonic() < float(getattr(self, "_barge_mute_until", 0.0) or 0.0)
-                        and not (abort_event is not None and abort_event.is_set())
-                    ):
-                        await asyncio.sleep(0.015)
-                    if abort_event is not None and abort_event.is_set():
-                        _close_stream(abort=True)
-                        abort_event.clear()
-                        duck_gain = 1.0
-                        continue
-
                 # Une seule tranche (~20 ms) : le signal d'interruption peut
                 # reprendre la main entre chaque bloc sans course PortAudio.
                 self.set_speaking(True)
                 self._flush_synced_speech_text()
 
-                # Ducking doux (-15 dB) pendant que l'utilisateur commence à
-                # parler en full-duplex, en attendant la coupe serveur.
-                now_duck = time.monotonic()
-                duck_target = (
-                    _DUCK_GAIN
-                    if now_duck < float(getattr(self, "_barge_duck_until", 0.0) or 0.0)
-                    else 1.0
-                )
-                next_gain = (
-                    duck_target
-                    if duck_target < duck_gain
-                    else min(1.0, duck_gain + 0.25)
-                )
-                out_chunk = _apply_duck_gain(chunk, duck_gain, next_gain)
-                duck_gain = next_gain
-
+                out_chunk = chunk
                 # Niveau réel de cette tranche (~20 ms) → l'orbe réagit à ce
                 # qui est effectivement en train de sortir des haut-parleurs,
                 # syllabe par syllabe, au lieu d'un pouls simulé indifférent
@@ -2684,9 +3021,11 @@ class AudioEngine:
                 update_visual = now_visual - last_visual_update >= 0.04
                 try:
                     samples = np.frombuffer(out_chunk, dtype=np.int16)
-                    if samples.size and update_visual:
+                    if samples.size:
                         rms = float(np.sqrt(np.mean((samples.astype(np.float32) / 32768.0) ** 2)))
-                        self.ui.set_volume(min(1.0, rms * 5.0))
+                        self._speaker_rms_env = max(rms, float(getattr(self, "_speaker_rms_env", 0.0)) * 0.8)
+                        if update_visual:
+                            self.ui.set_volume(min(1.0, rms * 5.0))
                 except Exception:
                     pass
                 try:
@@ -2696,12 +3035,40 @@ class AudioEngine:
                             last_visual_update = now_visual
                     except Exception:
                         pass
-                    underflowed, speaker_reference = await _write_chunk(out_chunk)
+                    if use_continuous:
+                        player = await _ensure_continuous_player()
+                        rendered = out_chunk
+                        speaker_reference = out_chunk
+                        if spatial_processor is not None:
+                            try:
+                                rendered = await loop.run_in_executor(
+                                    audio_executor, spatial_processor.process_chunk, out_chunk
+                                )
+                                stereo = np.frombuffer(rendered, dtype=np.int16).reshape(-1, 2)
+                                speaker_reference = np.mean(stereo.astype(np.float32), axis=1).astype(np.int16).tobytes()
+                            except Exception as exc:
+                                print(f"[JARVIS] ⚠️ HRTF désactivé après erreur : {exc}")
+                                _close_continuous_player()
+                                spatial_processor = None
+                                output_channels = CHANNELS
+                                player = await _ensure_continuous_player()
+                                rendered = speaker_reference = out_chunk
+                        # Contre-pression douce (~100 ms max en avance dans le
+                        # ring-buffer) pour garder les sous-titres synchronisés.
+                        max_buf_bytes = int(RECEIVE_SAMPLE_RATE * output_channels * 2 * 0.10)
+                        while player.buffered_bytes() > max_buf_bytes:
+                            if abort_event is not None and abort_event.is_set():
+                                break
+                            await asyncio.sleep(0.01)
+                        if abort_event is not None and abort_event.is_set():
+                            player.flush_immediate()
+                            abort_event.clear()
+                            continue
+                        player.push(rendered)
+                        underflowed = False
+                    else:
+                        underflowed, speaker_reference = await _write_chunk(out_chunk)
                     # ── AEC : alimenter la référence haut-parleur ──────────
-                    # Chaque chunk 24 kHz envoyé aux haut-parleurs sert de
-                    # référence à l'AEC pour la soustraction d'écho. On le
-                    # fait juste APRÈS l'écriture pour que le timing reflète
-                    # l'instant réel de sortie du son.
                     _fdx = getattr(self, "_duplex_filter", None)
                     if _fdx is not None:
                         try:
@@ -2710,7 +3077,10 @@ class AudioEngine:
                             logging.getLogger(__name__).debug("Référence AEC indisponible : %s", exc)
                     abort_event = getattr(self, "_audio_abort_event", None)
                     if abort_event is not None and abort_event.is_set():
-                        _close_stream(abort=True)
+                        if use_continuous and continuous_player is not None:
+                            continuous_player.flush_immediate()
+                        else:
+                            _close_stream(abort=True)
                         abort_event.clear()
                         continue
                     if underflowed:
@@ -2724,9 +3094,6 @@ class AudioEngine:
                 except asyncio.CancelledError:
                     raise
                 except RuntimeError:
-                    # Deux échecs consécutifs indiquent un périphérique réellement
-                    # indisponible ; la boucle de reconnexion de session prendra
-                    # alors le relais avec une erreur explicite.
                     raise
         except asyncio.CancelledError:
             _tool_ok, _tool_err = False, "CancelledError: délai dépassé ou session arrêtée"
@@ -2736,9 +3103,7 @@ class AudioEngine:
             raise
         finally:
             self.set_speaking(False)
+            _close_continuous_player()
             _close_stream(abort=True)
             self.reset_audio_and_turn_state("play_audio_exit")
-            # Ne jamais bloquer la boucle de reconnexion sur la terminaison
-            # interne d'un backend PortAudio débranché. Le stream est déjà
-            # abort/close et le worker sort dès son appel courant terminé.
             audio_executor.shutdown(wait=False, cancel_futures=True)

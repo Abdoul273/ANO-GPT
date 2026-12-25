@@ -654,7 +654,7 @@ def enable_echo_cancel(master_source: str, master_sink: Optional[str] = None) ->
         "aec_method=webrtc",
         (
             'aec_args="webrtc.gain_control=false webrtc.high_pass_filter=true '
-            'webrtc.noise_suppression=false webrtc.voice_detection=false"'
+            'webrtc.noise_suppression=true webrtc.voice_detection=false"'
         ),
     ]
     # Sans référence de lecture, WebRTC n'a rien à soustraire : la source

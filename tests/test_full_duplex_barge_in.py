@@ -14,7 +14,12 @@ import pytest
 from google.genai import types
 
 from core import audio_router
-from core.audio_engine import AudioEngine, _LocalBargeDucker, _apply_duck_gain
+from core.audio_engine import (
+    AudioEngine,
+    ContinuousOutputPlayer,
+    _SmartVoiceGate,
+    _apply_duck_gain,
+)
 from core.live_speech_config import (
     build_realtime_input_config,
     normalise_voice_interrupt_mode,
@@ -307,23 +312,93 @@ def test_apply_duck_gain_preserve_identite_et_attenue_proprement():
 
 
 def test_local_barge_ducker_respecte_armement_et_silence():
-    ducker = _LocalBargeDucker(16000)
-    ducker._vad = None  # déterministe en test unitaire
-    quiet = np.zeros(320, dtype=np.int16)  # 20 ms
-    loud = (np.ones(320, dtype=np.int16) * 4000).astype(np.int16)
+    gate = _SmartVoiceGate(16000, 320)
+    gate._vad_open = None
+    gate._vad_barge = None
+    # Bruit ambiant réaliste (~0.014 RMS) : au repos, seul du silence 0x00 part (0 tour fantôme).
+    ambient = (np.ones(320, dtype=np.int16) * 450).astype(np.int16)
+    for _ in range(15):
+        frames, barge = gate.process_frame(ambient, speaking=False, headphones=False)
+        assert barge is False
+        assert frames == [b"\x00" * 640]
 
-    # Silence ne déclenche jamais
-    for _ in range(20):
-        assert ducker.detect(quiet, speaking=True, headphones=False) == ""
+    # Pendant qu'ANO parle fort (speaker_rms=0.25), un écho résiduel (0.04) est ignoré
+    # (0 bégaiement / faux positif).
+    echo_residual = (np.ones(320, dtype=np.int16) * 1300).astype(np.int16)
+    for _ in range(15):
+        frames, barge = gate.process_frame(
+            echo_residual, speaking=True, headphones=False, speaker_rms=0.25,
+        )
+        assert barge is False
+        assert frames == [b"\x00" * 640]
 
-    # Voix forte : silence préemptif ("mute") en ~120 ms (arm 60 ms + confirm 60 ms),
-    # puis coupure définitive ("cut") après ~300 ms de voix continue.
-    ducker.reset()
-    actions = [ducker.detect(loud, speaking=True, headphones=False) for _ in range(18)]
-    first_mute = actions.index("mute")
-    first_cut = actions.index("cut")
-    assert 3 <= first_mute <= 6
-    assert first_cut > first_mute
+    # Une vraie voix utilisateur (~0.15 RMS) déclenche une coupure franche avec pré-roll 360 ms !
+    user_voice = (np.ones(320, dtype=np.int16) * 5000).astype(np.int16)
+    triggered_frames = []
+    triggered = False
+    for _ in range(10):
+        frames, barge = gate.process_frame(
+            user_voice, speaking=True, headphones=False, speaker_rms=0.25,
+        )
+        if barge:
+            triggered = True
+            triggered_frames = frames
+            break
+    assert triggered is True
+    assert len(triggered_frames) >= 4  # contient le pré-roll avant le point de déclenchement
+
+
+def test_continuous_output_player_flush_immediate_et_enveloppe():
+    player = ContinuousOutputPlayer(SimpleNamespace(), samplerate=24000, channels=1)
+    loud = (np.ones(480, dtype=np.int16) * 12000).tobytes()
+    player.push(loud + loud)
+    assert player.buffered_bytes() == len(loud) * 2
+
+    out = bytearray(len(loud))
+    player._callback(out, 480, None, None)
+    assert bytes(out) == loud
+    assert player.speaker_rms_env > 0.3
+
+    # Coupure immédiate : vide le reste et sort un fade-out doux puis 0x00
+    dropped = player.flush_immediate()
+    assert dropped == len(loud)
+    assert player.buffered_bytes() == 0
+
+    out_fade = bytearray(len(loud))
+    player._callback(out_fade, 480, None, None)
+    arr_fade = np.frombuffer(out_fade, dtype=np.int16)
+    assert arr_fade[-1] == 0
+
+    out_silent = bytearray(len(loud))
+    player._callback(out_silent, 480, None, None)
+    assert bytes(out_silent) == b"\x00" * len(loud)
+
+
+def test_stop_local_playback_arme_local_barge_dropping_sur_tour_en_vol():
+    host = SimpleNamespace(
+        _model_turn_active=True,
+        _interrupted=False,
+        _discard_turn_audio=False,
+        _local_barge_dropping=False,
+        _local_barge_since=0.0,
+        _is_speaking=True,
+        _speaking_lock=threading.Lock(),
+        _audio_abort_event=threading.Event(),
+        _speech_display_open=False,
+        _turn_done_event=asyncio.Event(),
+        audio_in_queue=asyncio.Queue(),
+        speech_text_queue=asyncio.Queue(),
+        ui=SimpleNamespace(muted=False, write_log=lambda _t: None, set_state=lambda _s: None),
+    )
+    host._drain_spoken_text_queue = lambda: AudioEngine._drain_spoken_text_queue(host)
+    host._reset_speech_sync = lambda: AudioEngine._reset_speech_sync(host)
+    host.set_speaking = lambda value: AudioEngine.set_speaking(host, value)
+
+    AudioEngine.stop_local_playback(host, drop_in_flight_turn=True)
+    assert AudioEngine.discard_model_audio(host) is True
+
+    AudioEngine._end_discarded_turn(host)
+    assert AudioEngine.discard_model_audio(host) is False
 
 
 def test_stop_local_playback_coupe_file_locale_sans_bloquer_le_nouveau_tour():

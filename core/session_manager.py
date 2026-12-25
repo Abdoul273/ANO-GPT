@@ -1829,11 +1829,15 @@ class SessionManager:
 
                         if sc.turn_complete:
                             self._awaiting_server_since = 0.0
+                            was_dropped_turn = bool(
+                                self.discard_model_audio() or tstat["drop"] > 0
+                            )
                             missing_pcm = not use_elevenlabs and tstat["enq"] == 0
                             degenerate_voice = (
                                 not use_elevenlabs
                                 and not self._interrupted
                                 and not self._noise_turn
+                                and not was_dropped_turn
                                 and _voice_output_is_degenerate(
                                     text_chars=len("".join(out_buf)),
                                     received=tstat["rx"],
@@ -1855,7 +1859,9 @@ class SessionManager:
                                 },
                             )
                             tstat = {"rx": 0, "drop": 0, "enq": 0, "silence": 0, "events": []}
-                            correcting_claim = self._check_unbacked_claim("".join(out_buf))
+                            correcting_claim = (
+                                False if was_dropped_turn else self._check_unbacked_claim("".join(out_buf))
+                            )
                             if missing_pcm and out_buf and not self.discard_model_audio():
                                 # Sans PCM, le lecteur n'affiche jamais les
                                 # sous-titres synchronisés : livrer le texte

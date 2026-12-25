@@ -763,6 +763,10 @@ class JarvisLive(AudioEngine, SessionManager, ToolDispatcher, ProactiveEngine, P
         self._headphones_active: bool = False
         self._barge_duck_until: float = 0.0
         self._barge_mute_until: float = 0.0
+        self._local_barge_dropping: bool = False
+        self._local_barge_since: float = 0.0
+        self._continuous_player = None
+        self._speaker_rms_env: float = 0.0
         self._output_reopen_evt: threading.Event | None = None
         # Une recherche profonde peut durer plus longtemps que le délai accordé
         # à un appel d'outil par Gemini Live. Elle vit donc hors du tour Live,
