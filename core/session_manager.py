@@ -1293,8 +1293,8 @@ class SessionManager:
         # une facturation active spécifique sur les modèles Live 3.x/3.8, sans
         # quoi Google rejette la session avec le code 1011 (quota/billing).
         declarations = self._live_declarations()
-        if self._live_models.current == "models/gemini-3.8-live":
-            # 3.8 exécute les fonctions en arrière-plan par défaut. Les outils
+        if self._live_models.current in {"models/gemini-4-live", "models/gemini-3.8-live"}:
+            # 3.8 et 4 Live supportent les fonctions asynchrones : les outils
             # d'ANO attendent leur résultat avant que la réponse vocale reparte.
             declarations = [{**decl, "behavior": "BLOCKING"} for decl in declarations]
         live_tools: list[dict] = [{"function_declarations": declarations}]

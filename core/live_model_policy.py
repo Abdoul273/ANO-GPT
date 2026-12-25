@@ -20,9 +20,9 @@ from dataclasses import dataclass
 
 # ── Session vocale Live ──────────────────────────────────────────────────────
 # Modèle principal en streaming bidirectionnel temps réel à ultra-faible latence.
-DEFAULT_PRIMARY_MODEL = "models/gemini-3.8-live"
-DEFAULT_FALLBACK_MODEL = "models/gemini-3.1-flash-live-preview"
-DEFAULT_EMERGENCY_MODEL = "models/gemini-2.5-flash-native-audio-latest"
+DEFAULT_PRIMARY_MODEL = "models/gemini-4-live"
+DEFAULT_FALLBACK_MODEL = "models/gemini-3.8-live"
+DEFAULT_EMERGENCY_MODEL = "models/gemini-3.1-flash-live-preview"
 LIVE_EXTENDED_THINKING_MODEL = "models/gemini-3.8-live-extended-thinking"
 
 # ── Rôles texte et vision ────────────────────────────────────────────────────
@@ -43,9 +43,9 @@ REASONING_PREVIEW_MODEL = "gemini-3-pro-preview"
 PINNED_PRO_MODEL = "gemini-2.5-pro"
 PINNED_FLASH_MODEL = "gemini-2.5-flash"
 #: Analyse d'écran par session Live audio-natif.
-SCREEN_LIVE_MODEL = "models/gemini-3.8-live"
+SCREEN_LIVE_MODEL = "models/gemini-4-live"
 #: Seconde passe de transcription pour les commandes sensibles.
-TRANSCRIBE_MODEL = "models/gemini-3.8-live"
+TRANSCRIBE_MODEL = "models/gemini-4-live"
 
 #: Rôle → identifiant, pour les usages dynamiques (diagnostic, configuration).
 MODEL_CATALOG: dict[str, str] = {

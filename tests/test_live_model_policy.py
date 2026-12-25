@@ -8,14 +8,14 @@ from core.live_model_policy import (
 def test_le_modele_live_historique_est_le_moteur_principal():
     policy = LiveModelPolicy()
     assert policy.current == DEFAULT_PRIMARY_MODEL
-    assert policy.current == "models/gemini-3.8-live"
+    assert policy.current == "models/gemini-4-live"
 
 
 def test_un_modele_indisponible_active_le_repli_historique():
     policy = LiveModelPolicy()
     assert policy.should_fallback("404 model not found for Live API")
     assert policy.activate_fallback() == DEFAULT_FALLBACK_MODEL
-    assert "gemini-3.1-flash-live-preview" in policy.current
+    assert "gemini-3.8-live" in policy.current
     assert policy.using_fallback
     assert not policy.should_fallback("model not found")
 
