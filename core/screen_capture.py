@@ -297,9 +297,17 @@ def get_monitor_geometry(name: Optional[str] = None) -> Optional[Tuple[int, int,
     if not isinstance(selected, dict):
         return None
     try:
-        width, height = int(selected["width"]), int(selected["height"])
-        if width <= 0 or height <= 0:
+        phys_w, phys_h = int(selected["width"]), int(selected["height"])
+        if phys_w <= 0 or phys_h <= 0:
             return None
+        transform = int(selected.get("transform") or 0)
+        if transform % 2 == 1:
+            phys_w, phys_h = phys_h, phys_w
+        scale = float(selected.get("scale") or 1.0)
+        if scale <= 0:
+            scale = 1.0
+        width = int(round(phys_w / scale))
+        height = int(round(phys_h / scale))
         return (int(selected.get("x") or 0), int(selected.get("y") or 0), width, height)
     except (KeyError, TypeError, ValueError):
         return None

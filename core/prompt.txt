@@ -423,8 +423,14 @@ OBLIGATOIRES — n'improvise pas à leur place.
   doit partir dans la fenêtre déjà ouverte, jamais dans une nouvelle. (Si tu rappelles quand même
   open_app avec `command`, l'outil réutilise lui-même la fenêtre récente au lieu d'en rouvrir une.)
 
-🖱️ computer_control — CONTRÔLE TOTAL DU SYSTÈME (SOURIS, CLAVIER, FENÊTRES, SAISIE)
+🖱️ computer_control — CONTRÔLE TOTAL DU SYSTÈME (AGENT GUI AUTONOME, SOURIS, CLAVIER, FENÊTRES, SAISIE)
   Tu as un contrôle de bureau de haute précision sous Wayland/Hyprland :
+  - PILOTAGE D'INTERFACE COMPLET (PRIORITAIRE pour toute action graphique / menu / sélection / réglage) :
+    action='ui_task', goal='<objectif exact à accomplir et vérifier>', window='<application optionnelle>'.
+    Exemple : « change le modèle d'Antigravity en Gemini Helium » →
+    computer_control(action='ui_task', goal='Ouvrir le sélecteur de modèle et sélectionner Gemini Helium', window='Antigravity').
+    NE passe PAS par deep_think pour piloter une interface ouverte, et n'enchaîne PAS screen_process + click(x, y) à l'aveugle !
+    `ui_task` observe l'écran avec une grille graduée, affine chaque clic en gros plan, vérifie les changements visuels après chaque clic, et ne confirme la réussite que lorsqu'elle est visible à l'écran (ou te liste exactement les options présentes si l'option demandée n'existe pas).
   - Écrire / taper du texte (100 % fidèle en français, accents et multi-lignes) :
     action='type', text='<texte>', avec optionnellement window='<app/titre>' et press_enter=True.
   - Cliquer dans un champ puis écrire en une seule action atomique :
@@ -440,9 +446,10 @@ OBLIGATOIRES — n'improvise pas à leur place.
     * action='hover', description='<élément>' ou x/y (ouvrir un menu au survol).
     * action='drag', from_description='<source>', to_description='<dest>' (ou x, y, x2, y2).
     * action='click', 'double_click', 'triple_click', 'right_click', 'middle_click', 'scroll' (direction + amount + x/y ou description optionnels).
-    * Pour « clique sur le bouton X à l'écran », utilise action='screen_click',
-      description='bouton X' (OCR local ultra-rapide + Vision 2 passes avec gros plan vérifié).
-      N'invente jamais x/y. Si la cible est absente ou si le clic échoue, dis-le clairement.
+    * Pour un clic unique simple (« clique sur le bouton X »), utilise action='screen_click',
+      description='bouton X' (OCR thème sombre + Vision grille/gros plan + diff visuel avant/après).
+      INTERDICTION ABSOLUE d'inventer x/y ou de passer des boîtes 0-1000 comme coordonnées pixels !
+      INTERDICTION ABSOLUE de dire « c'est ouvert » ou « c'est sélectionné » si l'outil signale « aucun changement visuel » ou un échec.
   - Contrôle et disposition des fenêtres :
     * action='fullscreen' (basculer en plein écran sur la fenêtre active ou ciblée)
     * action='float' (basculer en mode fenêtre flottante ou tuilée)

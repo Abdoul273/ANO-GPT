@@ -1861,34 +1861,181 @@ def _extract_ocr_label(description: str) -> Optional[str]:
     return cleaned
 
 
-def _ocr_find_text(description: str, *, window_only: bool = False) -> Optional[Tuple[int, int]]:
-    """Localise un libellé texte au pixel près via grim + Tesseract TSV (~180 ms).
-    Ne retourne une coordonnée que si la correspondance est nette (zéro faux positif)."""
+_VERIFIED_POINTS: List[Tuple[float, int, int, str]] = []
+_VERIFIED_POINTS_TTL_S = 25.0
+_VERIFIED_POINTS_TOL_PX = 14
+
+
+def _record_verified_point(x: int, y: int, label: str = "") -> None:
+    """Mémorise une coordonnée réellement localisée (OCR / Vision / cursor_pos)."""
+    now = time.monotonic()
+    _VERIFIED_POINTS[:] = [
+        item for item in _VERIFIED_POINTS if (now - item[0]) <= _VERIFIED_POINTS_TTL_S
+    ][-24:]
+    _VERIFIED_POINTS.append((now, int(x), int(y), str(label or "")))
+
+
+def _is_verified_point(x: Any, y: Any) -> bool:
+    """Vrai si (x, y) correspond à un point récemment mesuré (non deviné)."""
+    try:
+        ix, iy = int(x), int(y)
+    except (TypeError, ValueError):
+        return False
+    now = time.monotonic()
+    for ts, px, py, _lbl in reversed(_VERIFIED_POINTS):
+        if (now - ts) > _VERIFIED_POINTS_TTL_S:
+            continue
+        if abs(px - ix) <= _VERIFIED_POINTS_TOL_PX and abs(py - iy) <= _VERIFIED_POINTS_TOL_PX:
+            return True
+    return False
+
+
+def _prepare_ocr_image_for_tsv(src_path: str) -> Tuple[str, float, float, Optional[str]]:
+    """Prépare une image (thème sombre inversé, contraste, agrandissement si petite)
+    et renvoie ``(chemin_a_ocr, scale_x, scale_y, tmp_a_supprimer)``."""
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        return src_path, 1.0, 1.0, None
+    try:
+        with Image.open(src_path) as im:
+            orig_w, orig_h = im.size
+            if orig_w <= 0 or orig_h <= 0:
+                return src_path, 1.0, 1.0, None
+            gray = im.convert("L")
+            # Sur une petite région recadrée (ex. menu/barre), agrandir 2x rend
+            # les petites polices Electron (11-13 px) nettes pour Tesseract.
+            scale = 1.0
+            max_side = max(orig_w, orig_h)
+            if max_side < 700:
+                scale = min(2.2, 900.0 / float(max_side))
+            elif max_side > 1600:
+                scale = 1400.0 / float(max_side)
+            if abs(scale - 1.0) > 0.05:
+                resamp = getattr(Image, "Resampling", Image).LANCZOS
+                gray = gray.resize(
+                    (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale)))),
+                    resamp,
+                )
+            probe = gray.resize((32, 32))
+            pixels = list(probe.get_flattened_data()) if hasattr(probe, "get_flattened_data") else list(probe.getdata())
+            mean = sum(pixels) / max(1, len(pixels))
+            if mean < 115.0:
+                gray = ImageOps.invert(gray)
+            gray = ImageOps.autocontrast(gray, cutoff=2)
+            proc_w, proc_h = gray.size
+            with tempfile.NamedTemporaryFile(prefix="ano_ocr_prep_", suffix=".png", delete=False) as tf:
+                prep_path = tf.name
+            gray.save(prep_path, format="PNG", optimize=False)
+            return prep_path, proc_w / float(orig_w), proc_h / float(orig_h), prep_path
+    except Exception:
+        return src_path, 1.0, 1.0, None
+
+
+def _parse_tesseract_tsv_match(
+    tsv_stdout: str,
+    needle: str,
+    *,
+    origin_x: float,
+    origin_y: float,
+    coord_scale_x: float,
+    coord_scale_y: float,
+) -> Optional[Tuple[int, int]]:
+    """Recherche ``needle`` dans une sortie Tesseract TSV et renvoie son centre bureau."""
+    if not tsv_stdout or not needle:
+        return None
+    lines: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+    for row in tsv_stdout.splitlines()[1:]:
+        cols = row.split("\t")
+        if len(cols) < 12:
+            continue
+        word = cols[11].strip()
+        if not word:
+            continue
+        try:
+            conf = float(cols[10])
+            left, top, w, h = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+        except ValueError:
+            continue
+        if conf < 40.0 or w <= 0 or h <= 0:
+            continue
+        key = (cols[2], cols[3], cols[4])
+        lines.setdefault(key, []).append({
+            "text": _fold_text(word),
+            "left": left, "top": top, "right": left + w, "bottom": top + h,
+            "conf": conf,
+        })
+
+    needle_tokens = [tok for tok in re.split(r"\W+", needle) if tok]
+    if not needle_tokens:
+        return None
+
+    best: Optional[Tuple[float, float, float]] = None
+    for words in lines.values():
+        n = len(words)
+        k = len(needle_tokens)
+        for i in range(n):
+            window_words = words[i:i + max(1, k)]
+            if len(window_words) < k:
+                continue
+            joined = " ".join(w["text"] for w in window_words)
+            joined_clean = re.sub(r"[^\w\s]", " ", joined)
+            joined_clean = re.sub(r"\s+", " ", joined_clean).strip()
+            score = 0.0
+            if joined_clean == needle:
+                score = 1.0
+            elif k == 1 and joined_clean == needle_tokens[0]:
+                score = 0.98
+            elif needle in joined_clean and len(needle) >= 4:
+                score = 0.88 * (len(needle) / max(len(joined_clean), 1))
+            elif all(tok in joined_clean.split() for tok in needle_tokens):
+                score = 0.85
+            if score >= 0.82:
+                avg_conf = sum(w["conf"] for w in window_words) / len(window_words)
+                weighted = score * (0.7 + 0.3 * (avg_conf / 100.0))
+                l_px = min(w["left"] for w in window_words)
+                t_px = min(w["top"] for w in window_words)
+                r_px = max(w["right"] for w in window_words)
+                b_px = max(w["bottom"] for w in window_words)
+                cx = origin_x + ((l_px + r_px) / 2.0) / max(0.01, coord_scale_x)
+                cy = origin_y + ((t_px + b_px) / 2.0) / max(0.01, coord_scale_y)
+                if best is None or weighted > best[0]:
+                    best = (weighted, cx, cy)
+    if best is not None:
+        return int(round(best[1])), int(round(best[2]))
+    return None
+
+
+def _ocr_find_text_near(
+    label: str,
+    region_px: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Localise un libellé texte exact dans une région (ou le moniteur actif).
+
+    Prétraitement thème sombre + agrandissement sur les petites zones pour lire
+    fiablement les menus Electron/Antigravity/GTK sombres au pixel près.
+    """
     if not (_WAYLAND and _have("grim") and _have("tesseract")):
         return None
-    needle_raw = _extract_ocr_label(description)
-    if not needle_raw:
-        return None
-    needle = _fold_text(needle_raw)
+    needle = _fold_text(label)
     if len(needle) < 2:
         return None
 
     mon = _focused_monitor()
-    scale = float(mon.get("scale") or 1.0) or 1.0
+    mon_scale = float(mon.get("scale") or 1.0) or 1.0
     origin_x, origin_y = int(mon.get("x", 0)), int(mon.get("y", 0))
     grim_cmd = ["grim"]
-    if window_only and _have("hyprctl"):
-        win = _hyprctl_json("activewindow")
-        if isinstance(win, dict) and win.get("at") and win.get("size"):
-            wx, wy = int(win["at"][0]), int(win["at"][1])
-            ww, wh = int(win["size"][0]), int(win["size"][1])
-            if ww >= 40 and wh >= 40:
-                origin_x, origin_y = wx, wy
-                grim_cmd += ["-g", f"{wx},{wy} {ww}x{wh}"]
+    if region_px is not None:
+        rx1, ry1, rx2, ry2 = region_px
+        rw, rh = int(rx2 - rx1), int(ry2 - ry1)
+        if rw >= 24 and rh >= 16:
+            origin_x, origin_y = int(rx1), int(ry1)
+            grim_cmd += ["-g", f"{origin_x},{origin_y} {rw}x{rh}"]
     elif mon.get("name") and mon["name"] != "default":
         grim_cmd += ["-o", str(mon["name"])]
 
     tmp_path = None
+    prep_path = None
     try:
         with tempfile.NamedTemporaryFile(prefix="ano_ocr_", suffix=".png", delete=False) as tf:
             tmp_path = tf.name
@@ -1896,96 +2043,101 @@ def _ocr_find_text(description: str, *, window_only: bool = False) -> Optional[T
         cap = _run(grim_cmd, timeout=2.5, env=_hypr_env())
         if cap.returncode != 0 or not Path(tmp_path).exists():
             return None
-        ocr = _run(
-            ["tesseract", tmp_path, "stdout", "-l", "fra+eng", "--psm", "11", "tsv"],
-            timeout=3.5,
-        )
-        if ocr.returncode != 0 or not ocr.stdout:
-            return None
 
-        # Regroupe les mots par ligne (block_num, par_num, line_num)
-        lines: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
-        for row in ocr.stdout.splitlines()[1:]:
-            cols = row.split("\t")
-            if len(cols) < 12:
-                continue
-            word = cols[11].strip()
-            if not word:
-                continue
-            try:
-                conf = float(cols[10])
-                left, top, w, h = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
-            except ValueError:
-                continue
-            if conf < 45.0 or w <= 0 or h <= 0:
-                continue
-            key = (cols[2], cols[3], cols[4])
-            lines.setdefault(key, []).append({
-                "text": _fold_text(word),
-                "left": left, "top": top, "right": left + w, "bottom": top + h,
-                "conf": conf,
-            })
-
-        needle_tokens = [tok for tok in re.split(r"\W+", needle) if tok]
-        if not needle_tokens:
-            return None
-
-        best: Optional[Tuple[float, float, float]] = None  # (score, cx, cy)
-        for words in lines.values():
-            n = len(words)
-            k = len(needle_tokens)
-            for i in range(n):
-                window_words = words[i:i + max(1, k)]
-                if len(window_words) < k:
-                    continue
-                joined = " ".join(w["text"] for w in window_words)
-                joined_clean = re.sub(r"[^\w\s]", " ", joined)
-                joined_clean = re.sub(r"\s+", " ", joined_clean).strip()
-                score = 0.0
-                if joined_clean == needle:
-                    score = 1.0
-                elif k == 1 and joined_clean == needle_tokens[0]:
-                    score = 0.98
-                elif needle in joined_clean and len(needle) >= 4:
-                    score = 0.88 * (len(needle) / max(len(joined_clean), 1))
-                elif all(tok in joined_clean.split() for tok in needle_tokens):
-                    score = 0.85
-                if score >= 0.82:
-                    avg_conf = sum(w["conf"] for w in window_words) / len(window_words)
-                    weighted = score * (0.7 + 0.3 * (avg_conf / 100.0))
-                    l_px = min(w["left"] for w in window_words)
-                    t_px = min(w["top"] for w in window_words)
-                    r_px = max(w["right"] for w in window_words)
-                    b_px = max(w["bottom"] for w in window_words)
-                    cx = origin_x + ((l_px + r_px) / 2.0) / scale
-                    cy = origin_y + ((t_px + b_px) / 2.0) / scale
-                    if best is None or weighted > best[0]:
-                        best = (weighted, cx, cy)
-        if best is not None:
-            return int(round(best[1])), int(round(best[2]))
+        ocr_input, sx, sy, prep_path = _prepare_ocr_image_for_tsv(tmp_path)
+        psm_order = ("6", "11") if region_px is not None else ("11",)
+        for psm in psm_order:
+            ocr = _run(
+                ["tesseract", ocr_input, "stdout", "-l", "fra", "--psm", psm, "--oem", "1", "tsv"],
+                timeout=3.5,
+            )
+            if ocr.returncode != 0 or not ocr.stdout:
+                ocr = _run(
+                    ["tesseract", ocr_input, "stdout", "-l", "eng", "--psm", psm, "--oem", "1", "tsv"],
+                    timeout=3.5,
+                )
+            if ocr.returncode == 0 and ocr.stdout:
+                found = _parse_tesseract_tsv_match(
+                    ocr.stdout,
+                    needle,
+                    origin_x=origin_x,
+                    origin_y=origin_y,
+                    coord_scale_x=mon_scale * sx,
+                    coord_scale_y=mon_scale * sy,
+                )
+                if found is not None:
+                    _record_verified_point(found[0], found[1], label)
+                    return found
     except Exception:
         return None
     finally:
-        if tmp_path:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        for path in (prep_path, tmp_path):
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
     return None
+
+
+def _ocr_find_text(description: str, *, window_only: bool = False) -> Optional[Tuple[int, int]]:
+    """Localise un libellé texte au pixel près via grim + Tesseract TSV (thème sombre inclus).
+    Ne retourne une coordonnée que si la correspondance est nette (zéro faux positif)."""
+    if not (_WAYLAND and _have("grim") and _have("tesseract")):
+        return None
+    needle_raw = _extract_ocr_label(description)
+    if not needle_raw:
+        return None
+    region: Optional[Tuple[int, int, int, int]] = None
+    if window_only and _have("hyprctl"):
+        win = _hyprctl_json("activewindow")
+        if isinstance(win, dict) and win.get("at") and win.get("size"):
+            wx, wy = int(win["at"][0]), int(win["at"][1])
+            ww, wh = int(win["size"][0]), int(win["size"][1])
+            if ww >= 40 and wh >= 40:
+                region = (wx, wy, wx + ww, wy + wh)
+    return _ocr_find_text_near(needle_raw, region_px=region)
+
+
+def _capture_change_snapshot() -> Optional[Tuple[bytes, Tuple[float, float], Tuple[float, float]]]:
+    """Capture rapide du moniteur actif pour vérifier le diff visuel avant/après clic."""
+    if not (_WAYLAND and _have("grim")):
+        return None
+    try:
+        from core import screen_capture
+        mon = screen_capture.get_focused_monitor_name()
+        img_bytes, _mime, meta = screen_capture.capture_window_or_screen(
+            target="monitor", monitor_name=mon, compress=True,
+            max_dim=(960, 540), quality=75,
+        )
+        origin = meta.get("capture_origin") or (0, 0)
+        size = meta.get("capture_size") or (1920, 1080)
+        if img_bytes and len(origin) == 2 and len(size) == 2 and size[0] > 0 and size[1] > 0:
+            return img_bytes, (float(origin[0]), float(origin[1])), (float(size[0]), float(size[1]))
+    except Exception:
+        return None
+    return None
+
+
+_LAST_FIND_SOURCE: str = ""
 
 
 def _screen_find(description: str, *, use_ocr: bool = True, query: str = "") -> Optional[Tuple[int, int]]:
     """Centre réel d'un élément décrit, ou None. Jamais une approximation.
 
     Pipeline hybride façon Sky / Operator :
-    1. Passe OCR locale (grim + Tesseract fra+eng, ~180 ms) pour les libellés
+    1. Passe OCR locale (grim + Tesseract thème sombre) pour les libellés
        textuels exacts (boutons nommés, menus, onglets) : précision au pixel.
-    2. Passe Vision Gemini 2 étapes (`detect_screen_target_live`) : boîte
-       normalisée 0-1000 + contre-vérification sur gros plan recadré.
+    2. Passe Vision 2 étapes avec grille 0..1000 + gros plan affiné
+       (`detect_screen_target_live`).
     """
+    global _LAST_FIND_SOURCE
+    _LAST_FIND_SOURCE = ""
     if use_ocr:
         ocr_coords = _ocr_find_text(description)
         if ocr_coords is not None:
+            _LAST_FIND_SOURCE = "ocr"
+            _record_verified_point(ocr_coords[0], ocr_coords[1], description)
             return ocr_coords
 
     try:
@@ -2005,26 +2157,86 @@ def _screen_find(description: str, *, use_ocr: bool = True, query: str = "") -> 
     width, height = box.size
     if width <= 0 or height <= 0:
         return None
-    # La boîte est exprimée dans le repère de la capture ; l'origine du
-    # moniteur la ramène dans le bureau virtuel, sinon le clic part sur
-    # l'écran principal quel que soit l'écran réellement regardé.
     center_x = origin_x + ((xmin + xmax) / 2.0) / 1000.0 * width
     center_y = origin_y + ((ymin + ymax) / 2.0) / 1000.0 * height
     if not (origin_x <= center_x <= origin_x + width
             and origin_y <= center_y <= origin_y + height):
         print(f"[ComputerControl] Cible « {description} » hors capture, clic annulé.")
         return None
-    return int(round(center_x)), int(round(center_y))
+    found = (int(round(center_x)), int(round(center_y)))
+    _LAST_FIND_SOURCE = "vision"
+    _record_verified_point(found[0], found[1], description)
+    return found
 
 
-def _click_screen_target(description: str, button: str = "left", clicks: int = 1, *, smooth: bool = False) -> str:
-    """Capture et cible l'écran avant de cliquer ; ne confirme que le clic réel."""
+def _click_screen_target(
+    description: str,
+    button: str = "left",
+    clicks: int = 1,
+    *,
+    smooth: bool = False,
+    window: str = "",
+) -> str:
+    """Capture, cible avec précision, clique ET vérifie le changement visuel réel."""
+    if window:
+        focused = _focus_window(window)
+        if not (focused.startswith("Fenêtre") and "focalisée" in focused):
+            return f"Clic annulé : {focused}"
+        time.sleep(0.15)
+
     coords = _screen_find(description)
+    used_ocr = (_LAST_FIND_SOURCE == "ocr")
     if coords is None:
         return f"Je n'ai pas trouvé «{description}» à l'écran ; aucun clic effectué."
-    outcome = _click(x=coords[0], y=coords[1], button=button, clicks=clicks, smooth=smooth) if smooth else _click(x=coords[0], y=coords[1], button=button, clicks=clicks)
+
+    before_snap = _capture_change_snapshot()
+    outcome = (
+        _click(x=coords[0], y=coords[1], button=button, clicks=clicks, smooth=smooth)
+        if smooth else _click(x=coords[0], y=coords[1], button=button, clicks=clicks)
+    )
     if not re.match(r"^Clic (?:left|right|middle) à ", outcome):
         return f"{outcome} Cible «{description}» repérée à {coords}."
+
+    # Vérification objective avant/après : évite d'annoncer « c'est ouvert » si rien n'a réagi.
+    if before_snap is not None:
+        from core.gui_agent import measure_screen_change
+
+        before_bytes, origin, size = before_snap
+        time.sleep(0.28)
+        after_snap = _capture_change_snapshot()
+        if after_snap is not None:
+            click_rel = (
+                (coords[0] - origin[0]) / max(1.0, size[0]),
+                (coords[1] - origin[1]) / max(1.0, size[1]),
+            )
+            change = measure_screen_change(before_bytes, after_snap[0], click_rel=click_rel)
+            if not change.changed and used_ocr:
+                # L'OCR a peut-être visé une occurrence texte non-cliquable :
+                # repli automatique sur la vision avec grille + gros plan.
+                try:
+                    vis_coords = _screen_find(description, use_ocr=False)
+                except TypeError:
+                    vis_coords = None
+                if vis_coords is not None and math.hypot(vis_coords[0] - coords[0], vis_coords[1] - coords[1]) > 20.0:
+                    coords = vis_coords
+                    retry_out = _click(x=coords[0], y=coords[1], button=button, clicks=clicks)
+                    if re.match(r"^Clic (?:left|right|middle) à ", retry_out):
+                        time.sleep(0.28)
+                        after_retry = _capture_change_snapshot()
+                        if after_retry is not None:
+                            click_rel2 = (
+                                (coords[0] - origin[0]) / max(1.0, size[0]),
+                                (coords[1] - origin[1]) / max(1.0, size[1]),
+                            )
+                            change = measure_screen_change(before_bytes, after_retry[0], click_rel=click_rel2)
+            if not change.changed:
+                return (
+                    f"Clic envoyé sur «{description}» à {coords}, mais aucun changement visuel "
+                    "détecté à l'écran (ne prétends pas que le menu ou l'action s'est ouverte ; "
+                    "utilise action='ui_task' pour piloter l'interface étape par étape)."
+                )
+            return f"Clic envoyé et vérifié visuellement sur «{description}» à {coords} (l'écran a réagi)."
+
     return f"Clic envoyé sur «{description}» à {coords}."
 
 
@@ -2417,6 +2629,8 @@ _CANONICAL_MAP = {
     "saisis": "type", "entre": "type", "type_text": "type",
     "click_and_type": "click_and_type", "clique_et_tape": "click_and_type",
     "clique_et_ecris": "click_and_type", "fill": "click_and_type", "remplis": "click_and_type",
+    "ui_task": "ui_task", "gui_task": "ui_task", "control_ui": "ui_task",
+    "interact": "ui_task", "select_option": "ui_task", "tache_ui": "ui_task",
     "app_action": "app_action", "action_app": "app_action",
     "erase": "erase", "efface": "erase", "effacer": "erase", "delete_text": "erase",
     "backspace": "erase", "undo_type": "erase", "supprime": "erase",
@@ -2491,8 +2705,40 @@ def computer_control(parameters: dict, **kwargs) -> str:
 
     action = _CANONICAL_MAP.get(action_raw, action_raw)
     print(f"[ComputerControl] ▶ {action} {params}")
+
+    # Garde anti-coordonnées inventées (activé par le dispatcher sur les appels
+    # du modèle vocal quand l'utilisateur n'a pas dicté de coordonnées x,y) :
+    # bloque un clic/survol à l'aveugle sur des pixels devinés ou 0..1000 bruts.
+    if (params.get("_reject_unanchored_coords")
+            and action in {"click", "double_click", "triple_click", "right_click", "middle_click", "hover", "move"}
+            and not params.get("description")
+            and params.get("x") is not None and params.get("y") is not None
+            and not _is_verified_point(params.get("x"), params.get("y"))):
+        return (
+            f"Clic annulé : les coordonnées ({params.get('x')},{params.get('y')}) "
+            "n'ont pas été localisées sur l'écran (ne devine jamais x/y et n'utilise "
+            "jamais des boîtes 0-1000 comme pixels). Appelle computer_control avec "
+            "action='ui_task' et goal='<tâche complète>' ou action='screen_click' "
+            "avec description='<libellé ou bouton visible>'."
+        )
+
     try:
-        if action == "type":
+        if action == "ui_task":
+            goal = str(
+                params.get("goal") or params.get("description")
+                or params.get("text") or params.get("intent") or ""
+            ).strip()
+            if not goal:
+                return "Précise l'objectif graphique dans 'goal' pour ui_task."
+            from core.gui_agent import run_gui_task
+            res = run_gui_task(
+                goal,
+                window=str(params.get("window") or params.get("title") or ""),
+                max_steps=int(params.get("max_steps") or 6),
+                player=kwargs.get("player"),
+            )
+            return res.as_text()
+        elif action == "type":
             text = _terminal_command_from_voice_text(params.get("text", ""))
             if not text:
                 return "Aucun texte à taper."
@@ -2560,6 +2806,7 @@ def computer_control(parameters: dict, **kwargs) -> str:
                     button=str(params.get("button") or "left"),
                     clicks=int(params.get("clicks", 1)),
                     smooth=bool(params.get("smooth", False)),
+                    window=str(params.get("window") or params.get("title") or ""),
                 )
             x = params.get("x")
             y = params.get("y")
@@ -2644,7 +2891,10 @@ def computer_control(parameters: dict, **kwargs) -> str:
             desc = params.get("description", "")
             if not desc:
                 return "Aucune description fournie."
-            return _click_screen_target(str(desc))
+            return _click_screen_target(
+                str(desc),
+                window=str(params.get("window") or params.get("title") or ""),
+            )
         elif action == "move_to_workspace":
             ws = params.get("workspace", params.get("value"))
             if ws is None:

@@ -1482,29 +1482,32 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "computer_control",
-        "description": "Precision desktop control (Sky-grade): Unicode-safe typing, click_and_type, app_action (new_chat/tabs/find/save in active app), pixel-verified cursor/hover/drag/scroll, OCR+Vision targeting, window/workspace control, status and volume.",
+        "description": "Precision desktop control & autonomous GUI agent: multi-step ui_task (observe with coordinate grid, zoom-refine click, verify real screen diff), Unicode-safe typing, click_and_type, app_action (new_chat/tabs/find/save), pixel-verified cursor/hover/drag/scroll, OCR+Vision targeting, window/workspace control, status and volume.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "action":      {
                     "type": "STRING",
                     "description": (
-                        "type | click_and_type | smart_type | app_action | click | double_click | triple_click | "
+                        "ui_task | type | click_and_type | smart_type | app_action | click | double_click | triple_click | "
                         "right_click | middle_click | hover | drag | cursor_pos | hotkey | press | scroll | move | "
                         "copy | paste | wait | erase | clear_field | focus_window | fullscreen | float | center | "
                         "close | move_to_workspace | switch_workspace | list_windows | screen_find | screen_click | "
                         "random_data | user_data | system_status | workspace_overview | clipboard_status | "
                         "volume_get | volume_set | volume_mute. "
+                        "ui_task is the PRIMARY action for ANY graphical UI manipulation (opening a dropdown, selecting a model/option, changing an app setting, clicking through menus): pass goal='<clear objective>' and optional window='<app>'. It observes the screen with a coordinate grid, refines clicks via zoomed crops, verifies visual changes after every step, and only reports success when visually confirmed. "
                         "type supports full French/Unicode/multiline text into active or target 'window'. "
                         "click_and_type clicks a visible input ('description' or x/y) then types Unicode text (optional clear_first/press_enter). "
                         "app_action runs semantic actions in the ACTIVE open app: intent='new_chat' (nouvelle discussion in Antigravity/IDE/ChatGPT/Claude), "
                         "'new_tab', 'close_tab', 'reopen_tab', 'next_tab', 'prev_tab', 'find', 'save', 'undo', 'redo', 'reload', 'command_palette'. "
                         "erase is the ONLY action for « efface » after typing (scope: last|word|all, or count). "
                         "switch_workspace changes workspace without moving windows; move_to_workspace moves a window only when requested. "
-                        "screen_click/screen_find use OCR+Vision with crop verification — never guess x/y. "
+                        "screen_click/screen_find use dark-mode OCR + grid Vision with zoomed crop refinement and post-click visual diff — NEVER guess x/y and NEVER pass 0-1000 boxes as x/y. "
                         "For user screenshots use capture_control."
                     )
                 },
+                "goal":             {"type": "STRING", "description": "For ui_task: exact GUI goal to accomplish and visually verify (e.g. 'Select Gemini Helium model in Antigravity')"},
+                "max_steps":        {"type": "INTEGER", "description": "For ui_task: max visual steps (default 6)"},
                 "text":             {"type": "STRING", "description": "Unicode text to type or paste"},
                 "window":           {"type": "STRING", "description": "Target window title/class to focus first"},
                 "intent":           {"type": "STRING", "description": "For app_action: new_chat|new_tab|close_tab|reopen_tab|next_tab|prev_tab|find|save|undo|redo|reload|command_palette|select_all"},
@@ -2442,21 +2445,42 @@ def _is_destructive(name: str, args: dict) -> bool:
 
 _FAILURE_MARKERS = ("failed", "échec", "echec", "a échoué", "erreur", "error:",
                     "impossible", "introuvable", "clic annulé", "aucun clic effectué",
-                    "je n'ai pas trouvé")
+                    "je n'ai pas trouvé", "aucun changement visuel", "n'apparaît pas",
+                    "n'apparait pas", "objectif non confirmé", "contrôle rendu",
+                    "non vérifiées")
 
 
 def _looks_like_failure(result: Any) -> bool:
-    head = " ".join(str(result or "").split())[:160].casefold()
+    head = " ".join(str(result or "").split())[:200].casefold()
     return head.startswith(("tool '", "erreur", "échec", "echec")) or any(
-        m in head[:60] for m in _FAILURE_MARKERS
+        m in head[:140] for m in _FAILURE_MARKERS
     )
 
 
+def _has_explicit_coords(request: str) -> bool:
+    return bool(re.search(r"\b\d{1,4}\s*[,;x×]\s*\d{1,4}\b", str(request or "")))
+
+
+def _looks_like_ui_task(request: str) -> bool:
+    """Détecte une demande de pilotage GUI multi-étapes (menu, sélection, réglage)."""
+    text = str(request or "").strip()
+    if not text:
+        return False
+    return bool(re.search(
+        r"\b(?:s[ée]lectionne|choisis|mets[- ]?(?:le|la|toi)?\s+sur|passe(?:r)?\s+(?:le\s+mod[èe]le\s+)?(?:sur|[àa]|en)|"
+        r"change(?:r)?\s+(?:le\s+mod[èe]le|le\s+th[èe]me|la\s+langue|le\s+param[èe]tre|le\s+r[ée]glage)|"
+        r"clique\s+toi[- ]m[êe]me|prends\s+le\s+contr[ôo]le|ouvre\s+le\s+menu\s+et)\b",
+        text,
+        re.IGNORECASE,
+    ))
+
+
 def _click_target_from_request(request: str) -> str:
-    """Repère une cible nommée pour empêcher un clic sur des coordonnées devinées."""
+    """Repère une cible nommée simple pour empêcher un clic sur des coordonnées devinées."""
+    text = str(request or "").strip()
     match = re.search(
         r"\b(?:clique|cliquer|click)\s+(?:sur\s+)?(.+)$",
-        str(request or "").strip(), re.IGNORECASE,
+        text, re.IGNORECASE,
     )
     if not match:
         return ""
@@ -2464,7 +2488,13 @@ def _click_target_from_request(request: str) -> str:
         r"\s+(?:sur|dans)\s+(?:mon|l['’]|le)\s*[ée]cran\s*$",
         "", match.group(1).strip(" .!?"), flags=re.IGNORECASE,
     ).strip(" .!?")
-    if re.fullmatch(r"\d+\s*[,;]\s*\d+", target):
+    if not target or re.fullmatch(r"\d+\s*[,;]\s*\d+", target):
+        return ""
+    # Une phrase comme « clique toi-même, tu mets sur Gemini Helium » n'est pas
+    # un nom de bouton mais une tâche UI complète.
+    if re.match(r"^(?:toi[- ]m[êe]me|moi[- ]m[êe]me|dessus|l[àa])\b", target, re.IGNORECASE):
+        return ""
+    if "," in target or len(target.split()) > 8:
         return ""
     return target
 
@@ -3226,13 +3256,23 @@ class ToolDispatcher:
                 result = await asyncio.to_thread(
                     telegram_courses, parameters=args, player=self.ui, speak=self.speak,
                 )
+            elif name == "computer_control":
+                result = await asyncio.to_thread(
+                    computer_control, parameters=args, player=self.ui,
+                )
             else:
                 return
         except Exception as exc:
             result = f"{title} a échoué : {str(exc)[:300]}"
             self._task_card(task_id, f"{title} — échec", _task_result_excerpt(result), "error")
         else:
-            self._task_card(task_id, f"{title} terminée", _task_result_excerpt(result), "done")
+            failed = _looks_like_failure(result)
+            self._task_card(
+                task_id,
+                f"{title} — échec" if failed else f"{title} terminée",
+                _task_result_excerpt(result),
+                "error" if failed else "done",
+            )
 
         result = str(result or f"{title} terminé.").strip()
         self._ui_card("show_card", "result", title, result[:12_000])
@@ -4473,19 +4513,51 @@ class ToolDispatcher:
 
             elif name == "computer_control":
                 control_args = dict(args)
-                if (str(control_args.get("action") or "").casefold() in {"click", "screen_click"}
-                        and not control_args.get("description")):
-                    target = _click_target_from_request(
-                        getattr(self, "_live_user_text", "")
+                cc_act = str(control_args.get("action") or "").strip().casefold()
+                spoken = str(
+                    getattr(self, "_live_user_text", "")
+                    or getattr(self, "_last_user_phrase", "")
+                    or ""
+                ).strip()
+                if cc_act in {"click", "double_click", "triple_click", "right_click",
+                              "middle_click", "screen_click", "hover", "move"}:
+                    if not control_args.get("description"):
+                        target = _click_target_from_request(spoken)
+                        if target and cc_act in {"click", "screen_click"}:
+                            control_args["description"] = target
+                            control_args.pop("x", None)
+                            control_args.pop("y", None)
+                        elif (not _has_explicit_coords(spoken)
+                              and _looks_like_ui_task(spoken)
+                              and cc_act in {"click", "double_click", "screen_click"}):
+                            # Le modèle a tenté un clic à l'aveugle sur une tâche UI
+                            # multi-étapes : on bascule sur l'agent GUI vérifié.
+                            control_args = {
+                                "action": "ui_task",
+                                "goal": spoken,
+                                "window": str(control_args.get("window") or control_args.get("title") or ""),
+                            }
+                            cc_act = "ui_task"
+                        elif not _has_explicit_coords(spoken):
+                            control_args["_reject_unanchored_coords"] = True
+
+                if cc_act in {"ui_task", "gui_task", "control_ui", "interact", "select_option", "tache_ui"}:
+                    if self._start_deferred_tool(name, control_args):
+                        result = (
+                            "Je prends la main sur l'écran pour effectuer et vérifier l'action. "
+                            "Dis-le brièvement à l'utilisateur sans prétendre que c'est déjà fait ; "
+                            "le résultat vérifié arrivera tout de suite après. Ne rappelle pas cet outil."
+                        )
+                    else:
+                        result = (
+                            "Un contrôle d'écran est déjà en cours ; dis-le brièvement "
+                            "et ne rappelle pas cet outil."
+                        )
+                else:
+                    r = await loop.run_in_executor(
+                        None, lambda: computer_control(parameters=control_args, player=self.ui)
                     )
-                    if target:
-                        control_args["description"] = target
-                        control_args.pop("x", None)
-                        control_args.pop("y", None)
-                r = await loop.run_in_executor(
-                    None, lambda: computer_control(parameters=control_args, player=self.ui)
-                )
-                result = r or "Done."
+                    result = r or "Done."
 
             elif name == "game_updater":
                 r = await loop.run_in_executor(None, lambda: game_updater(parameters=args, player=self.ui, speak=self.speak))

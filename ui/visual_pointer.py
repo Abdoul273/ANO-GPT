@@ -686,14 +686,104 @@ def _valid_target_box(values: Tuple[float, float, float, float]) -> bool:
     return _MIN_BOX_AREA <= area <= _MAX_BOX_AREA
 
 
+def annotate_coordinate_grid(
+    img_bytes: bytes,
+    *,
+    step: int = 100,
+    minor_step: int = 50,
+    quality: int = 92,
+) -> bytes:
+    """Superpose une grille de repérage normalisée 0..1000 sur une capture.
+
+    Les modèles multimodaux (Azure GPT, Gemini) estiment mal les coordonnées
+    brutes sur un écran 1920x1080 nu, surtout pour de petits boutons (flèches,
+    icônes 16x16). Une grille graduée visible leur permet de LIRE la position
+    directement sur l'image au lieu de la deviner.
+    """
+    if not img_bytes:
+        return img_bytes
+    try:
+        import io
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return img_bytes
+    try:
+        base = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    except Exception:
+        return img_bytes
+
+    width, height = base.size
+    if width < 64 or height < 64:
+        return img_bytes
+
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    try:
+        font = ImageFont.load_default()
+    except Exception:
+        font = None
+
+    # Lignes secondaires très discrètes tous les 50/1000 (sans encombrer le texte)
+    if minor_step and minor_step < step:
+        for val in range(minor_step, 1000, minor_step):
+            if val % step == 0:
+                continue
+            x = int(round(val / 1000.0 * width))
+            y = int(round(val / 1000.0 * height))
+            draw.line([(x, 0), (x, height)], fill=(0, 212, 255, 42), width=1)
+            draw.line([(0, y), (width, y)], fill=(0, 212, 255, 42), width=1)
+
+    # Lignes principales tous les 100/1000 avec double contraste (sombre + cyan)
+    for val in range(step, 1000, step):
+        x = int(round(val / 1000.0 * width))
+        y = int(round(val / 1000.0 * height))
+        # Verticale (x)
+        draw.line([(x + 1, 0), (x + 1, height)], fill=(0, 0, 0, 95), width=1)
+        draw.line([(x, 0), (x, height)], fill=(0, 230, 255, 115), width=1)
+        # Horizontale (y)
+        draw.line([(0, y + 1), (width, y + 1)], fill=(0, 0, 0, 95), width=1)
+        draw.line([(0, y), (width, y)], fill=(0, 230, 255, 115), width=1)
+
+        label = str(val)
+        # Cartouches lisibles sur les 4 bords (haut/bas pour x, gauche/droite pour y)
+        lx = max(2, min(width - 28, x - 12))
+        draw.rectangle([(lx, 2), (lx + 26, 15)], fill=(8, 12, 20, 215))
+        draw.text((lx + 2, 3), label, fill=(130, 245, 255, 255), font=font)
+        draw.rectangle([(lx, height - 16), (lx + 26, height - 2)], fill=(8, 12, 20, 215))
+        draw.text((lx + 2, height - 15), label, fill=(130, 245, 255, 255), font=font)
+
+        ly = max(16, min(height - 30, y - 6))
+        draw.rectangle([(2, ly), (28, ly + 13)], fill=(8, 12, 20, 215))
+        draw.text((4, ly + 1), label, fill=(255, 225, 110, 255), font=font)
+        draw.rectangle([(width - 28, ly), (width - 2, ly + 13)], fill=(8, 12, 20, 215))
+        draw.text((width - 26, ly + 1), label, fill=(255, 225, 110, 255), font=font)
+
+    # Petits repères croisés aux intersections majeures (tous les 200)
+    for vx in range(200, 1000, 200):
+        for vy in range(200, 1000, 200):
+            px = int(round(vx / 1000.0 * width))
+            py = int(round(vy / 1000.0 * height))
+            draw.rectangle([(px - 2, py - 2), (px + 2, py + 2)], fill=(255, 225, 110, 185))
+
+    composed = Image.alpha_composite(base, overlay).convert("RGB")
+    buf = io.BytesIO()
+    composed.save(buf, format="JPEG", quality=quality)
+    return buf.getvalue()
+
+
 def _confirm_target_box(client, gtypes, img_bytes: bytes, mime: str,
                         values: Tuple[float, float, float, float],
-                        target: str, models) -> bool:
-    """Recadre la zone trouvée et demande si elle contient vraiment la cible.
+                        target: str, models) -> Union[bool, Tuple[float, float, float, float]]:
+    """Recadre un gros plan agrandi avec grille 0..1000, vérifie la cible ET affine sa boîte.
 
-    C'est la seule vérification qui attrape un pointage au hasard : le modèle
-    ne revoit plus tout l'écran, seulement ce qu'il a désigné. Une invention ne
-    survit pas au gros plan.
+    Une localisation grossière peut viser 30 à 60 px à côté d'une petite icône
+    ou d'une flèche de menu. En recadrant puis en agrandissant la zone avec sa
+    propre grille 0..1000 :
+    1. On élimine les inventions (un faux positif ne survit pas au gros plan).
+    2. On recentre la boîte au pixel près dans l'image complète.
+
+    Renvoie False si infirmé, une boîte globale affinée ``(ymin, xmin, ymax, xmax)``
+    si raffinée, ou True si confirmé sans raffinement.
     """
     try:
         import io
@@ -704,26 +794,44 @@ def _confirm_target_box(client, gtypes, img_bytes: bytes, mime: str,
         image = Image.open(io.BytesIO(img_bytes))
         width, height = image.size
         ymin, xmin, ymax, xmax = values
-        pad_x = max(12.0, (xmax - xmin) * 0.25 / 1000.0 * width)
-        pad_y = max(12.0, (ymax - ymin) * 0.25 / 1000.0 * height)
+        box_w_px = (xmax - xmin) / 1000.0 * width
+        box_h_px = (ymax - ymin) / 1000.0 * height
+        # Marge généreuse autour des petites cibles pour récupérer une icône
+        # légèrement décalée lors de la passe 1 (ex. flèche à côté d'un libellé).
+        pad_x = max(48.0, box_w_px * 0.45)
+        pad_y = max(36.0, box_h_px * 0.45)
         left = max(0, int(xmin / 1000.0 * width - pad_x))
         top = max(0, int(ymin / 1000.0 * height - pad_y))
         right = min(width, int(xmax / 1000.0 * width + pad_x))
         bottom = min(height, int(ymax / 1000.0 * height + pad_y))
-        if right - left < 8 or bottom - top < 8:
+        crop_w, crop_h = right - left, bottom - top
+        if crop_w < 8 or crop_h < 8:
             return False
+        cropped = image.crop((left, top, right, bottom)).convert("RGB")
+        # Agrandit les petits recadrages pour rendre la mini-grille parfaitement lisible
+        min_edge = 520
+        if max(crop_w, crop_h) < min_edge:
+            scale = min(3.0, min_edge / float(max(crop_w, crop_h)))
+            resamp = getattr(Image, "Resampling", Image).LANCZOS
+            cropped = cropped.resize(
+                (max(1, int(round(crop_w * scale))), max(1, int(round(crop_h * scale)))),
+                resamp,
+            )
         buffer = io.BytesIO()
-        image.crop((left, top, right, bottom)).convert("RGB").save(
-            buffer, format="JPEG", quality=92)
-        crop_bytes = buffer.getvalue()
+        cropped.save(buffer, format="JPEG", quality=94)
+        crop_bytes = annotate_coordinate_grid(buffer.getvalue(), step=200, minor_step=100, quality=94)
     except Exception:
         return False
 
     from core.multimodal_vision import _call_gemini_vision
     prompt = (
-        f"Ce gros plan est extrait d'une capture d'écran. Contient-il « {target} » ?\n"
-        "Réponds UNIQUEMENT par un JSON strict : {\"match\": true} ou {\"match\": false}.\n"
-        "En cas de doute, réponds false."
+        f"Ce gros plan est extrait d'une capture d'écran, avec une grille de coordonnées "
+        f"0 à 1000 (X en cyan haut/bas, Y en jaune gauche/droite).\n"
+        f"Contient-il réellement l'élément cliquable « {target} » ?\n"
+        "Réponds UNIQUEMENT par un JSON strict :\n"
+        '{"match": true, "box": [ymin, xmin, ymax, xmax]}\n'
+        "où `box` serre EXACTEMENT l'élément cliquable dans CE gros plan (0..1000). "
+        'En cas de doute ou si l\'élément n\'est pas clairement présent, réponds {"match": false}.'
     )
     try:
         resp, _model = _call_gemini_vision(
@@ -737,7 +845,26 @@ def _confirm_target_box(client, gtypes, img_bytes: bytes, mime: str,
         match = _re.search(r"\{.*\}", text, _re.DOTALL)
         if not match:
             return False
-        return bool(_json.loads(match.group(0)).get("match"))
+        parsed = _json.loads(match.group(0))
+        if not bool(parsed.get("match")):
+            return False
+        rbox = parsed.get("box")
+        if isinstance(rbox, list) and len(rbox) >= 4:
+            try:
+                cymin, cxmin, cymax, cxmax = (float(v) for v in rbox[:4])
+            except (TypeError, ValueError):
+                return True
+            if (0.0 <= cymin < cymax <= 1000.0 and 0.0 <= cxmin < cxmax <= 1000.0
+                    and (cymax - cymin) >= 4.0 and (cxmax - cxmin) >= 4.0):
+                # Re-projection précise du gros plan vers l'image complète (0..1000)
+                g_xmin = (left + (cxmin / 1000.0) * crop_w) / float(width) * 1000.0
+                g_xmax = (left + (cxmax / 1000.0) * crop_w) / float(width) * 1000.0
+                g_ymin = (top + (cymin / 1000.0) * crop_h) / float(height) * 1000.0
+                g_ymax = (top + (cymax / 1000.0) * crop_h) / float(height) * 1000.0
+                refined = (g_ymin, g_xmin, g_ymax, g_xmax)
+                if _valid_target_box(refined):
+                    return refined
+        return True
     except Exception as exc:
         print(f"[VisualPointer] Contre-vérification impossible : {exc}")
         return False
@@ -754,12 +881,17 @@ def detect_screen_target_live(target: str, query: str = "") -> Optional[ScreenTa
         import re
         from core import screen_capture
         from core.multimodal_vision import (
-            _call_gemini_vision, _get_api_key, capture_policy,
+            _call_gemini_vision, _get_api_key, _load_cfg, capture_policy,
             vision_model_cascade,
         )
 
         api_key = _get_api_key()
-        if not api_key:
+        cfg = _load_cfg()
+        azure_ok = bool(
+            str(cfg.get("azure_openai_endpoint") or "").strip()
+            and str(cfg.get("azure_openai_api_key") or "").strip()
+        )
+        if not api_key and not azure_ok:
             return None
 
         # Chaque moniteur garde sa résolution et sa géométrie propres. Une
@@ -769,13 +901,25 @@ def detect_screen_target_live(target: str, query: str = "") -> Optional[ScreenTa
         from google import genai
         from google.genai import types as gtypes
 
-        client = genai.Client(api_key=api_key)
+        client = None
+        if api_key:
+            try:
+                client = genai.Client(api_key=api_key, http_options={
+                    "timeout": 8_000,
+                    "retry_options": {"attempts": 1},
+                })
+            except TypeError:
+                client = genai.Client(api_key=api_key)
         # Le modèle vision configuré (Pro par défaut) au lieu de Flash en dur :
         # la localisation fine est exactement ce que Pro fait mieux.
         models = vision_model_cascade()
         prompt = (
-            f"Analyse cette capture d'écran et localise précisément l'élément « {target} ».\n"
+            f"Analyse cette capture d'écran (superposée d'une grille 0 à 1000 : "
+            f"X en cyan haut/bas, Y en jaune gauche/droite) et localise précisément "
+            f"l'élément cliquable « {target} ».\n"
             f"Contexte additionnel : {query}\n"
+            "LIS les graduations de la grille directement autour de l'élément pour "
+            "donner des coordonnées exactes.\n"
             "Retourne UNIQUEMENT un JSON strict :\n"
             '{"box": [ymin, xmin, ymax, xmax], "label": "ce qui se trouve vraiment '
             'à cet endroit", "confidence": 0-100}\n'
@@ -799,9 +943,11 @@ def detect_screen_target_live(target: str, query: str = "") -> Optional[ScreenTa
                         or len(origin) != 2 or len(size) != 2
                         or size[0] <= 0 or size[1] <= 0):
                     continue
+                grid_bytes = annotate_coordinate_grid(img_bytes)
+                grid_mime = "image/jpeg" if grid_bytes is not img_bytes else mime
                 resp, _model = _call_gemini_vision(
                     client, gtypes,
-                    [gtypes.Part.from_bytes(data=img_bytes, mime_type=mime), prompt],
+                    [gtypes.Part.from_bytes(data=grid_bytes, mime_type=grid_mime), prompt],
                     models,
                 )
                 text = (getattr(resp, "text", "") or "").strip()
@@ -819,12 +965,16 @@ def detect_screen_target_live(target: str, query: str = "") -> Optional[ScreenTa
                 confidence = float(data.get("confidence") or 0.0)
                 if confidence < _MIN_CONFIDENCE:
                     continue
-                # Toute cible externe doit survivre à un gros plan, même si
-                # le premier modèle s'est dit très sûr de lui.
-                if not _confirm_target_box(
-                        client, gtypes, img_bytes, mime, values, target, models):
+                # Toute cible externe doit survivre à un gros plan (qui affine
+                # aussi le centre exact dans l'image complète).
+                confirmed = _confirm_target_box(
+                    client, gtypes, img_bytes, mime, values, target, models
+                )
+                if not confirmed:
                     print(f"[VisualPointer] « {target} » infirmé par la contre-vérification.")
                     continue
+                if isinstance(confirmed, tuple) and len(confirmed) == 4 and _valid_target_box(confirmed):
+                    values = confirmed
                 return ScreenTargetBox(
                     box=values,
                     origin=(float(origin[0]), float(origin[1])),

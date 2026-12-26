@@ -17,17 +17,18 @@ _ORDER = re.compile(
     r"bouge|mets|met|mettre|passe|passer|va|active|activer|desactive|desactiver|coupe|couper|"
     r"allume|eteins|augmente|baisse|monte|diminue|change|changer|connecte|deconnecte|"
     r"redemarre|verrouille|capture|prends|joue|pause|arrete|supprime|efface|installe|"
-    r"minimise|maximise|agrandis|reduis|bascule|range|organise|tape|ecris|ecrire|saisis|navigue)\b"
+    r"minimise|maximise|agrandis|reduis|bascule|range|organise|tape|ecris|ecrire|saisis|navigue|"
+    r"clique|cliquer|selectionne|selectionner|choisis|choisir|coche|cocher|decoche|decocher)\b"
 )
 _QUESTION = re.compile(r"^(est[- ]ce|est ce|tu peux me dire|dis[- ]moi|qu'?est|quel|quelle|combien|pourquoi|comment)\b")
 
 # Le modèle affirme que c'est accompli.
 _CLAIM = re.compile(
-    r"(c'est (fait|bon|ok|plie|regle|ouvert|ferme|lance|parti)|"
-    r"\best (deja )?(ouverte?|fermee?|lancee?|sur le bureau|sur l'espace|deplacee?|active[e]?|desactive[e]?)|"
+    r"(c'est (fait|bon|ok|plie|regle|ouvert|ferme|lance|parti|selectionne|choisi)|"
+    r"\best (deja )?(ouverte?|fermee?|lancee?|sur le bureau|sur l'espace|deplacee?|active[e]?|desactive[e]?|selectionne[e]?|choisi[e]?)|"
     r"\bsont (ouvertes?|fermees?)|"
     r"\bj'ai (bien )?(ouvert|ferme|lance|deplace|envoye|mis|active|desactive|coupe|augmente|baisse|change|"
-    r"connecte|range|installe|supprime|ecrit|tape|saisi)|"
+    r"connecte|range|installe|supprime|ecrit|tape|saisi|clique|selectionne|choisi|coche)|"
     r"\bvoila,? (c'est|j'ai|la|le)|\bmission accomplie|\bc'est chose faite|\bdeja fait)"
 )
 

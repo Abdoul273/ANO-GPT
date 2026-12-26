@@ -69,7 +69,10 @@ class VisionAnalysisResult:
                 lines.append(f"- {label} @ {box}")
             lines.append(
                 "Si l'utilisateur demande où se trouve un élément, appelle "
-                "point_on_screen avec description=libellé et ces coordonnées."
+                "point_on_screen avec description=libellé et ces coordonnées. "
+                "NE PAS passer ces valeurs 0-1000 comme x,y à computer_control : "
+                "pour cliquer ou agir dans l'interface, utilise computer_control "
+                "avec action='ui_task' (objectif complet) ou action='screen_click' (description)."
             )
         if self.pointed:
             lines.append("Un cadre néon a déjà été posé sur la cible principale.")
@@ -420,6 +423,11 @@ def _call_gemini_vision(client: Any, gtypes: Any, contents: list, models: Sequen
         azure = _azure_vision_relay(contents, RuntimeError("quota Gemini temporairement suspendu"))
         if azure is not None:
             return azure
+    if client is None:
+        azure = _azure_vision_relay(contents, RuntimeError("client Gemini absent")) if azure_relay else None
+        if azure is not None:
+            return azure
+        raise RuntimeError("Client Gemini absent et relais Azure indisponible.")
     for model in models:
         try:
             config = gtypes.GenerateContentConfig(
@@ -566,6 +574,66 @@ def highlight_vision_targets(
     except Exception as exc:
         print(f"[Vision] pointeur impossible : {exc}")
         return False
+
+
+def vision_json_query(
+    image_bytes: bytes,
+    mime_type: str,
+    prompt: str,
+    *,
+    system: str = "",
+    timeout: int = _AZURE_VISION_TIMEOUT_S,
+) -> Tuple[Dict[str, Any], str]:
+    """Interroge le meilleur moteur vision disponible et renvoie ``(dict_json, modele)``.
+
+    Préfère Azure Vision quand il est configuré (rapide et sans quota nul),
+    puis retombe sur la cascade Gemini bornée (1 tentative, timeout 8 s).
+    """
+    cfg = _load_cfg()
+    azure_configured = bool(
+        str(cfg.get("azure_openai_endpoint") or "").strip()
+        and str(cfg.get("azure_openai_api_key") or "").strip()
+    )
+    azure_exc: Optional[BaseException] = None
+    if azure_configured:
+        try:
+            from core import azure_specialists
+            raw, azure_model = azure_specialists.vision(
+                image_bytes, mime_type, prompt,
+                system=system, json_mode=True, timeout=timeout,
+            )
+            data = _parse_vision_json(raw)
+            if isinstance(data, dict) and data:
+                return data, f"azure:{azure_model}"
+        except Exception as exc:
+            azure_exc = exc
+            print(f"[Vision] Azure JSON indisponible, essai Gemini : {exc}")
+
+    api_key = _get_api_key()
+    if not api_key:
+        if azure_exc is not None:
+            raise azure_exc
+        raise RuntimeError("Aucun fournisseur vision configuré (Azure ou Gemini).")
+
+    from google import genai
+    from google.genai import types as gtypes
+
+    try:
+        client = genai.Client(api_key=api_key, http_options={
+            "timeout": _GEMINI_REQUEST_TIMEOUT_MS,
+            "retry_options": {"attempts": 1},
+        })
+    except TypeError:
+        client = genai.Client(api_key=api_key)
+    full_prompt = f"{system}\n\n{prompt}".strip() if system else prompt
+    contents = [
+        gtypes.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+        full_prompt,
+    ]
+    resp, model_used = _call_gemini_vision(
+        client, gtypes, contents, vision_model_cascade(), azure_relay=False,
+    )
+    return _parse_vision_json(getattr(resp, "text", "") or ""), model_used
 
 
 def analyze_visual_content(

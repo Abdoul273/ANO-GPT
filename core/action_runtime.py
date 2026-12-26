@@ -93,6 +93,8 @@ _POLICIES: dict[str, ActionPolicy] = {
     "telegram_courses": ActionPolicy(timeout_s=75.0, max_concurrency=1),
     "file_controller": ActionPolicy(timeout_s=75.0),
     "browser_control": ActionPolicy(timeout_s=60.0),
+    # Localisation visuelle (grille + gros plan) et boucle GUI vérifiée (ui_task).
+    "computer_control": ActionPolicy(timeout_s=65.0),
     "screen_process": ActionPolicy(timeout_s=35.0),
     # Localisation puis vérification en gros plan, éventuellement sur un
     # second moniteur ; le délai standard de 20 s coupe ce second passage.
@@ -149,7 +151,12 @@ _ARG_ALIASES: dict[str, dict[str, str]] = {
         "mode": "action", "command": "action",
     },
     "browser_control": {"command": "action"},
-    "computer_control": {"command": "action"},
+    "computer_control": {
+        "command": "action",
+        "task": "goal",
+        "objective": "goal",
+        "objectif": "goal",
+    },
     "music_control": {"command": "action", "text": "query"},
     "music_recognition": {"command": "action", "source": "target", "platform": "target"},
     "visual_recognition": {"command": "action", "text": "question", "who": "name",
