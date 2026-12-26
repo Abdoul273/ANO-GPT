@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""CLI de gestion du serveur GPU UI-TARS-1.5-7B sur Google Colab pour ANO-GPT.
+
+Usage :
+  ./scripts/ano-gui-colab start [--gpu T4]   # Démarre le GPU Colab + configure ANO-GPT
+  ./scripts/ano-gui-colab status             # Vérifie /health et la latence en ms
+  ./scripts/ano-gui-colab stop               # Coupe le GPU Colab et désactive l'endpoint
+  ./scripts/ano-gui-colab set-url URL TOKEN  # Enregistre un serveur lancé manuellement sur Colab Web
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+API_KEYS_PATH = ROOT / "config" / "api_keys.json"
+SERVER_SCRIPT = ROOT / "scripts" / "colab_uitars_server.py"
+DEFAULT_SESSION = "ano-gui"
+DEFAULT_MODEL = "ByteDance-Seed/UI-TARS-1.5-7B"
+
+
+def _update_api_keys(updates: dict[str, str | None]) -> None:
+    data: dict = {}
+    if API_KEYS_PATH.exists():
+        data = json.loads(API_KEYS_PATH.read_text(encoding="utf-8"))
+    for k, v in updates.items():
+        if v is None:
+            data.pop(k, None)
+        else:
+            data[k] = v
+    API_KEYS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(API_KEYS_PATH.parent), prefix=".api_keys.", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, API_KEYS_PATH)
+
+
+def _colab_bin() -> str:
+    path = shutil.which("colab")
+    if not path:
+        raise SystemExit("CLI `colab` introuvable. Installe-le avec : uv tool install google-colab-cli")
+    return path
+
+
+def _run_colab(*args: str, input_text: str | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [_colab_bin(), *args],
+        input=input_text,
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    session = args.session
+    gpu = args.gpu
+    model = args.model
+
+    print(f"[ano-gui-colab] Vérification de la session Colab « {session} »...")
+    sessions = _run_colab("sessions", check=False)
+    if session not in (sessions.stdout + sessions.stderr):
+        print(f"[ano-gui-colab] Allocation d'une VM Google Colab GPU {gpu}...")
+        created = _run_colab("new", "-s", session, "--gpu", gpu, check=False)
+        if created.returncode != 0:
+            print(created.stdout)
+            print(created.stderr, file=sys.stderr)
+            print(
+                "\n[ano-gui-colab] L'allocation GPU via CLI a échoué (quota ou tier Colab).\n"
+                "Alternative immédiate : importe scripts/colab_uitars_notebook.ipynb sur "
+                "https://colab.research.google.com (Exécution → GPU T4 → Exécuter tout), "
+                "puis colle la commande `./scripts/ano-gui-colab set-url ...` affichée.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"[ano-gui-colab] VM Colab GPU {gpu} prête.")
+    else:
+        print(f"[ano-gui-colab] Réutilisation de la session active « {session} ».")
+
+    print("[ano-gui-colab] Envoi du serveur UI-TARS-1.5-7B sur Colab...")
+    _run_colab("upload", "-s", session, str(SERVER_SCRIPT), "/content/colab_uitars_server.py")
+
+    launch_code = f"""
+import os, subprocess, pathlib
+pathlib.Path('/tmp/ano_uitars_ready.json').unlink(missing_ok=True)
+subprocess.run(['pkill', '-f', 'colab_uitars_server.py'], check=False)
+env = dict(os.environ, UITARS_MODEL={model!r})
+log = open('/tmp/ano_uitars.log', 'w')
+subprocess.Popen(['python3', '/content/colab_uitars_server.py'], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+print('LAUNCHED')
+"""
+    _run_colab("exec", "-s", session, input_text=launch_code)
+    print("[ano-gui-colab] Chargement du modèle 4-bit sur GPU + ouverture du tunnel Cloudflare (~60-150 s au 1er lancement)...")
+
+    poll_code = """
+import pathlib, json
+p = pathlib.Path('/tmp/ano_uitars_ready.json')
+if p.exists():
+    print('READY:' + p.read_text())
+else:
+    log = pathlib.Path('/tmp/ano_uitars.log')
+    tail = log.read_text(errors='ignore').splitlines()[-3:] if log.exists() else []
+    print('WAIT:' + ' | '.join(tail))
+"""
+    deadline = time.monotonic() + 360.0
+    last_status = ""
+    info = None
+    while time.monotonic() < deadline:
+        res = _run_colab("exec", "-s", session, input_text=poll_code, check=False)
+        out = (res.stdout or "").strip()
+        for line in out.splitlines():
+            if line.startswith("READY:"):
+                info = json.loads(line[6:])
+                break
+            if line.startswith("WAIT:") and line != last_status:
+                last_status = line
+                print(f"  … {line[5:]}")
+        if info is not None:
+            break
+        time.sleep(5.0)
+
+    if info is None:
+        print("[ano-gui-colab] Délai dépassé. Journaux Colab :", file=sys.stderr)
+        logs = _run_colab("exec", "-s", session, input_text="print(open('/tmp/ano_uitars.log').read()[-2000:])", check=False)
+        print(logs.stdout, file=sys.stderr)
+        return 1
+
+    _update_api_keys({
+        "gui_agent_endpoint": info["url"],
+        "gui_agent_api_key": info["token"],
+        "gui_agent_model": info.get("model") or model,
+    })
+    print(f"[ano-gui-colab] Configuré dans config/api_keys.json : {info['url']}")
+
+    from core import uitars_client
+    ok, msg, _ms = uitars_client.check_health(timeout_s=8.0)
+    print(f"[ano-gui-colab] {msg}")
+    if ok:
+        print("[ano-gui-colab] ANO-GPT utilise maintenant UI-TARS-1.5-7B (GPU Colab) pour contrôler ton PC.")
+        print("[ano-gui-colab] Quand tu as fini, coupe le GPU avec : ./scripts/ano-gui-colab stop")
+    return 0 if ok else 1
+
+
+def cmd_set_url(args: argparse.Namespace) -> int:
+    url = args.url.strip().rstrip("/")
+    token = (args.token or "").strip()
+    updates: dict[str, str | None] = {
+        "gui_agent_endpoint": url,
+        "gui_agent_model": args.model,
+    }
+    if token:
+        updates["gui_agent_api_key"] = token
+    _update_api_keys(updates)
+    from core import uitars_client
+    ok, msg, _ms = uitars_client.check_health(timeout_s=8.0)
+    print(f"[ano-gui-colab] {msg}")
+    return 0 if ok else 1
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    from core import uitars_client
+    cfg = uitars_client.get_config()
+    if cfg is None:
+        print("[ano-gui-colab] Aucun serveur GUI configuré (mode Azure par défaut).")
+        return 0
+    print(f"[ano-gui-colab] Endpoint : {cfg.endpoint}")
+    print(f"[ano-gui-colab] Modèle   : {cfg.model}")
+    ok, msg, _ms = uitars_client.check_health(cfg, timeout_s=6.0)
+    print(f"[ano-gui-colab] État     : {msg}")
+    return 0 if ok else 1
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    if shutil.which("colab"):
+        res = _run_colab("stop", "-s", args.session, check=False)
+        if res.returncode == 0:
+            print(f"[ano-gui-colab] Session Colab « {args.session} » arrêtée.")
+        else:
+            print(f"[ano-gui-colab] Session « {args.session} » déjà arrêtée ou introuvable.")
+    _update_api_keys({"gui_agent_endpoint": None, "gui_agent_api_key": None})
+    print("[ano-gui-colab] Endpoint retiré de config/api_keys.json (ANO-GPT repasse sur Azure).")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Pilote le serveur GPU UI-TARS sur Google Colab pour ANO-GPT.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_start = sub.add_parser("start", help="Démarre la VM Colab GPU et connecte ANO-GPT")
+    p_start.add_argument("--gpu", default="T4", choices=("T4", "L4", "A100", "G4", "H100"))
+    p_start.add_argument("--session", default=DEFAULT_SESSION)
+    p_start.add_argument("--model", default=DEFAULT_MODEL)
+    p_start.set_defaults(func=cmd_start)
+
+    p_set = sub.add_parser("set-url", help="Enregistre l'URL et le token d'un serveur Colab Web")
+    p_set.add_argument("url", help="URL HTTPS (ex. https://xxxx.trycloudflare.com)")
+    p_set.add_argument("token", nargs="?", default="", help="Token Bearer affiché par Colab")
+    p_set.add_argument("--model", default=DEFAULT_MODEL)
+    p_set.set_defaults(func=cmd_set_url)
+
+    p_status = sub.add_parser("status", help="Teste la connexion et la latence du serveur GUI")
+    p_status.set_defaults(func=cmd_status)
+
+    p_stop = sub.add_parser("stop", help="Arrête la VM Colab et repasse sur Azure")
+    p_stop.add_argument("--session", default=DEFAULT_SESSION)
+    p_stop.set_defaults(func=cmd_stop)
+
+    args = parser.parse_args()
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

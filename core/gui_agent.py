@@ -330,9 +330,16 @@ def run_gui_task(
     capture_fn: Optional[Callable[[], Tuple[bytes, str, Tuple[float, float], Tuple[float, float], str]]] = None,
     vision_fn: Optional[Callable[..., Tuple[Dict[str, Any], str]]] = None,
     ocr_near_fn: Optional[Callable[[str, Optional[Tuple[int, int, int, int]]], Optional[Tuple[int, int]]]] = None,
+    uitars_fn: Optional[Callable[..., Tuple[Any, Tuple[int, int]]]] = None,
 ) -> GuiTaskResult:
-    """Exécute une tâche GUI multi-étapes observée et vérifiée de bout en bout."""
+    """Exécute une tâche GUI multi-étapes observée et vérifiée de bout en bout.
+
+    Utilise en priorité un serveur spécialisé UI-TARS-1.5-7B (Google Colab GPU
+    ou local) en 1 passe rapide (~1 s/étape), avec repli automatique sur Azure
+    Vision + grille 0..1000 + zoom-affinage si le serveur Colab est éteint.
+    """
     from actions import computer_control as cc
+    from core import uitars_client
     from core.multimodal_vision import vision_json_query
     from ui.visual_pointer import annotate_coordinate_grid
 
@@ -412,39 +419,73 @@ def run_gui_task(
                 trace=trace,
             )
 
-        grid_bytes = annotate_coordinate_grid(before_bytes)
-        grid_mime = "image/jpeg" if grid_bytes is not before_bytes else mime
-        win_info = cc._active_window_info()
-        win_title = cc._active_window_title()
-        active_desc = f"{win_info.get('class') or '?'} — {win_title}" if win_title else (win_info.get("class") or "")
+        # ── Voie rapide : serveur spécialisé UI-TARS-1.5-7B (1 passe ~1 s) ───
+        use_uitars = (uitars_fn is not None) or (vision_fn is None and uitars_client.is_available())
+        uitars_act = None
+        uitars_img_size: Optional[Tuple[int, int]] = None
+        if use_uitars:
+            try:
+                predictor = uitars_fn or uitars_client.predict_next_action
+                uitars_act, uitars_img_size = predictor(before_bytes, clean_goal, history=history)
+            except Exception as exc:
+                print(f"[GuiAgent] UI-TARS indisponible, repli Azure/Vision : {exc}")
+                uitars_act = None
 
-        prompt = _build_step_prompt(clean_goal, step, max_steps, active_desc, history)
-        remaining = max(5, int(deadline - time.monotonic()))
-        try:
-            plan, _model = ask_vision(grid_bytes, grid_mime, prompt, timeout=min(16, remaining))
-        except Exception as exc:
-            return GuiTaskResult(
-                ok=False,
-                status="failed",
-                summary=f"L'analyse visuelle du contrôle d'écran a échoué : {exc}",
-                steps_taken=steps_taken,
-                trace=trace,
-            )
+        if uitars_act is not None and uitars_img_size is not None:
+            action = uitars_act.action
+            observation = uitars_act.thought
+            reason = uitars_act.reason
+            visible_options: List[str] = []
+            plan: Dict[str, Any] = {
+                "action": action,
+                "target": uitars_act.thought or "cible UI-TARS",
+                "text": uitars_act.text,
+                "press_enter": uitars_act.press_enter,
+                "keys": uitars_act.keys,
+                "direction": uitars_act.direction,
+                "_uitars_point": (
+                    uitars_client.img_point_to_screen(uitars_act.point_img, uitars_img_size, origin, size)
+                    if uitars_act.point_img is not None else None
+                ),
+                "_uitars_end_point": (
+                    uitars_client.img_point_to_screen(uitars_act.end_point_img, uitars_img_size, origin, size)
+                    if uitars_act.end_point_img is not None else None
+                ),
+            }
+        else:
+            grid_bytes = annotate_coordinate_grid(before_bytes)
+            grid_mime = "image/jpeg" if grid_bytes is not before_bytes else mime
+            win_info = cc._active_window_info()
+            win_title = cc._active_window_title()
+            active_desc = f"{win_info.get('class') or '?'} — {win_title}" if win_title else (win_info.get("class") or "")
 
-        if not isinstance(plan, dict) or not plan.get("action"):
-            return GuiTaskResult(
-                ok=False,
-                status="failed",
-                summary="Le planificateur visuel n'a pas renvoyé d'action exploitable.",
-                steps_taken=steps_taken,
-                trace=trace,
-            )
+            prompt = _build_step_prompt(clean_goal, step, max_steps, active_desc, history)
+            remaining = max(5, int(deadline - time.monotonic()))
+            try:
+                plan, _model = ask_vision(grid_bytes, grid_mime, prompt, timeout=min(16, remaining))
+            except Exception as exc:
+                return GuiTaskResult(
+                    ok=False,
+                    status="failed",
+                    summary=f"L'analyse visuelle du contrôle d'écran a échoué : {exc}",
+                    steps_taken=steps_taken,
+                    trace=trace,
+                )
 
-        action = str(plan.get("action") or "").strip().lower()
-        observation = str(plan.get("observation") or "").strip()
-        reason = str(plan.get("reason") or "").strip()
-        raw_opts = plan.get("visible_options") or []
-        visible_options = [str(o).strip() for o in raw_opts if str(o).strip()] if isinstance(raw_opts, list) else []
+            if not isinstance(plan, dict) or not plan.get("action"):
+                return GuiTaskResult(
+                    ok=False,
+                    status="failed",
+                    summary="Le planificateur visuel n'a pas renvoyé d'action exploitable.",
+                    steps_taken=steps_taken,
+                    trace=trace,
+                )
+
+            action = str(plan.get("action") or "").strip().lower()
+            observation = str(plan.get("observation") or "").strip()
+            reason = str(plan.get("reason") or "").strip()
+            raw_opts = plan.get("visible_options") or []
+            visible_options = [str(o).strip() for o in raw_opts if str(o).strip()] if isinstance(raw_opts, list) else []
 
         if action == "done":
             return GuiTaskResult(
@@ -493,9 +534,14 @@ def run_gui_task(
             px_coords: Optional[Tuple[int, int]] = None
             source = "vision"
 
+            # 0) Coordonnée directe issue d'UI-TARS-1.5 (déjà ancrée au pixel près)
+            if isinstance(plan.get("_uitars_point"), tuple):
+                px_coords = plan["_uitars_point"]
+                source = "ui-tars"
+
             # 1) Si un libellé texte exact est visible, OCR local dans la région
             #    autour de la boîte Vision (évite les faux positifs ailleurs).
-            if ocr_text:
+            if px_coords is None and ocr_text:
                 region_px: Optional[Tuple[int, int, int, int]] = None
                 if box_norm is not None:
                     ymin, xmin, ymax, xmax = box_norm
@@ -585,15 +631,30 @@ def run_gui_task(
             trace.append(f"hotkey {keys_val} → {outcome}")
             time.sleep(0.25)
 
+        elif action == "drag":
+            p1 = plan.get("_uitars_point")
+            p2 = plan.get("_uitars_end_point")
+            if isinstance(p1, tuple) and isinstance(p2, tuple):
+                outcome = cc._drag(x1=p1[0], y1=p1[1], x2=p2[0], y2=p2[1])
+                last_agent_cursor = cc._read_cursor_pos() or (float(p2[0]), float(p2[1]))
+                trace.append(f"drag {p1}->{p2} → {outcome}")
+                time.sleep(0.28)
+            else:
+                history.append(f"Étape {step}: coordonnées drag absentes.")
+                continue
+
         elif action == "scroll":
             direction = str(plan.get("direction") or "down").strip().lower()
             amount = int(plan.get("amount") or 4)
-            box_norm = _norm_box_valid(plan.get("box"))
             sx = sy = None
-            if box_norm is not None:
-                ymin, xmin, ymax, xmax = box_norm
-                sx = int(round(origin[0] + ((xmin + xmax) / 2.0 / 1000.0) * size[0]))
-                sy = int(round(origin[1] + ((ymin + ymax) / 2.0 / 1000.0) * size[1]))
+            if isinstance(plan.get("_uitars_point"), tuple):
+                sx, sy = plan["_uitars_point"]
+            else:
+                box_norm = _norm_box_valid(plan.get("box"))
+                if box_norm is not None:
+                    ymin, xmin, ymax, xmax = box_norm
+                    sx = int(round(origin[0] + ((xmin + xmax) / 2.0 / 1000.0) * size[0]))
+                    sy = int(round(origin[1] + ((ymin + ymax) / 2.0 / 1000.0) * size[1]))
             outcome = cc._scroll(direction, amount, x=sx, y=sy)
             last_agent_cursor = cc._read_cursor_pos()
             trace.append(f"scroll {direction} x{amount} → {outcome}")

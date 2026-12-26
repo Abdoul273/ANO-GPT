@@ -2163,8 +2163,12 @@ def _ocr_find_text(description: str, *, window_only: bool = False) -> Optional[T
     return _ocr_find_text_near(needle_raw, region_px=region)
 
 
-def _capture_change_snapshot() -> Optional[Tuple[bytes, Tuple[float, float], Tuple[float, float]]]:
-    """Capture rapide du moniteur actif pour vérifier le diff visuel avant/après clic."""
+def _capture_change_snapshot(
+    *,
+    max_dim: Tuple[int, int] = (960, 540),
+    quality: int = 75,
+) -> Optional[Tuple[bytes, Tuple[float, float], Tuple[float, float]]]:
+    """Capture rapide du moniteur actif (diff avant/après ou ciblage UI-TARS)."""
     if not (_WAYLAND and _have("grim")):
         return None
     try:
@@ -2172,7 +2176,7 @@ def _capture_change_snapshot() -> Optional[Tuple[bytes, Tuple[float, float], Tup
         mon = screen_capture.get_focused_monitor_name()
         img_bytes, _mime, meta = screen_capture.capture_window_or_screen(
             target="monitor", monitor_name=mon, compress=True,
-            max_dim=(960, 540), quality=75,
+            max_dim=max_dim, quality=quality,
         )
         origin = meta.get("capture_origin") or (0, 0)
         size = meta.get("capture_size") or (1920, 1080)
@@ -2203,6 +2207,21 @@ def _screen_find(description: str, *, use_ocr: bool = True, query: str = "") -> 
             _LAST_FIND_SOURCE = "ocr"
             _record_verified_point(ocr_coords[0], ocr_coords[1], description)
             return ocr_coords
+
+    # Passe 2 rapide : serveur UI-TARS-1.5 (Colab GPU ou local) si configuré (~1 s)
+    try:
+        from core import uitars_client
+        if uitars_client.is_available():
+            snap = _capture_change_snapshot(max_dim=(1344, 756), quality=88)
+            if snap is not None:
+                img_bytes, origin, size = snap
+                found_tars = uitars_client.locate_element(img_bytes, description, origin, size)
+                if found_tars is not None:
+                    _LAST_FIND_SOURCE = "ui-tars"
+                    _record_verified_point(found_tars[0], found_tars[1], description)
+                    return found_tars
+    except Exception as exc:
+        print(f"[ComputerControl] UI-TARS ignoré, repli vision : {exc}")
 
     try:
         from ui.visual_pointer import detect_screen_target_live
