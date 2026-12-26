@@ -320,3 +320,65 @@ def test_claim_guard_catches_unbacked_click_and_model_selection():
         "C'est fait, Gemini Helium est sélectionné.",
         0,
     )
+
+
+def test_hypr_dispatch_translates_workspace_to_lua_for_hyprland_057(monkeypatch):
+    """Régression session 2026-12-26 07:09 : Hyprland 0.57 rejette `workspace 1`
+    (erreur Lua) et exige `hl.dsp.focus({ workspace = \"1\" })`."""
+    calls = []
+
+    def fake_hypr(*args):
+        calls.append(args)
+        if args == ("dispatch", 'hl.dsp.focus({ workspace = "1" })'):
+            return cc.kit.ProcResult(cmd=("hyprctl", *args), code=0, out="ok\n")
+        return cc.kit.ProcResult(
+            cmd=("hyprctl", *args),
+            code=0,
+            out='error: 3 [string "return hl.dispatch(workspace 1)"]:1: \')\' expected near \'1\'',
+        )
+
+    monkeypatch.setattr(cc.kit, "hypr", fake_hypr)
+    assert cc._hypr_dispatch("workspace", "1") is True
+    assert calls == [("dispatch", 'hl.dsp.focus({ workspace = "1" })')]
+
+
+def test_focus_window_switches_workspace_via_lua_and_focuses_antigravity(monkeypatch):
+    monkeypatch.setattr(cc, "_WAYLAND", True)
+    monkeypatch.setattr(cc, "_have", lambda cmd: cmd == "hyprctl")
+    monkeypatch.setattr(cc.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cc.kit, "hypr_invalidate", lambda: None)
+
+    state = {"ws": 2, "active": "0xother"}
+    clients = [{
+        "address": "0xag1",
+        "class": "antigravity-app",
+        "title": "Antigravity",
+        "workspace": {"id": 1},
+    }]
+
+    def fake_hypr_json(name):
+        if name == "clients":
+            return clients
+        if name == "activeworkspace":
+            return {"id": state["ws"]}
+        if name == "activewindow":
+            return {"address": state["active"]}
+        return None
+
+    def fake_hypr(*args):
+        if args == ("dispatch", 'hl.dsp.focus({ workspace = "1" })'):
+            state["ws"] = 1
+            return cc.kit.ProcResult(cmd=("hyprctl", *args), code=0, out="ok\n")
+        return cc.kit.ProcResult(cmd=("hyprctl", *args), code=0, out="error: unknown")
+
+    monkeypatch.setattr(cc, "_hyprctl_json", fake_hypr_json)
+    monkeypatch.setattr(cc.kit, "hypr", fake_hypr)
+    monkeypatch.setattr(
+        cc, "_hypr_focus_window",
+        lambda sel: state.update(active="0xag1") or True,
+    )
+
+    res = cc._focus_window("Antigravity")
+    assert "Fenêtre focalisée" in res
+    assert state["ws"] == 1
+    assert state["active"] == "0xag1"

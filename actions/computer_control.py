@@ -178,13 +178,63 @@ def _hyprctl_json(*args: str):
     return kit.hypr_json(*args, default=None)
 
 
+def _lua_for_legacy_dispatch(dispatcher: str, arg: str = "") -> Optional[str]:
+    """Traduit un dispatcher Hyprland legacy en syntaxe Lua (Hyprland >= 0.55)."""
+    d = (dispatcher or "").strip()
+    a = (arg or "").strip()
+    if not d or d.startswith("hl."):
+        return None
+    low = d.lower()
+
+    def _esc(val: str) -> str:
+        return val.replace("\\", "\\\\").replace('"', '\\"')
+
+    if low == "workspace" and a:
+        return f'hl.dsp.focus({{ workspace = "{_esc(a)}" }})'
+    if low == "focuswindow" and a:
+        return f'hl.dsp.focus({{ window = "{_esc(a)}" }})'
+    if low in ("movetoworkspacesilent", "movetoworkspace") and "," in a:
+        ws_part, win_part = a.split(",", 1)
+        follow = "true" if low == "movetoworkspace" else "false"
+        return (
+            f'hl.dsp.window.move({{ workspace = "{_esc(ws_part.strip())}", '
+            f'window = "{_esc(win_part.strip())}", follow = {follow} }})'
+        )
+    if low == "movecursor":
+        parts = a.split()
+        if len(parts) == 2 and all(p.lstrip("-").isdigit() for p in parts):
+            return f"hl.dsp.cursor.move({{ x = {parts[0]}, y = {parts[1]} }})"
+    if low == "fullscreen":
+        return "hl.dsp.window.fullscreen()"
+    if low == "togglefloating":
+        return "hl.dsp.window.float()"
+    if low == "centerwindow":
+        return "hl.dsp.window.center()"
+    if low == "killactive":
+        return "hl.dsp.window.kill()"
+    if low == "closewindow" and a:
+        return f'hl.dsp.window.kill({{ window = "{_esc(a)}" }})'
+    return None
+
+
 def _hypr_dispatch(dispatcher: str, arg: str = "") -> bool:
-    """Hyprland répond 0 même pour un dispatcher inconnu : on lit la sortie."""
+    """Hyprland répond 0 même pour un dispatcher inconnu : on lit la sortie.
+    Sur Hyprland >= 0.55 (Lua), traduit d'abord les dispatchers legacy en hl.dsp.*
+    puis retombe sur la syntaxe historique si besoin."""
+    lua_cmd = _lua_for_legacy_dispatch(dispatcher, arg)
+    if lua_cmd:
+        res_lua = kit.hypr("dispatch", lua_cmd)
+        if res_lua.ok:
+            out_lua = (res_lua.out or "").lower()
+            err_lua = (res_lua.err or "").lower()
+            if not any(bad in out_lua or bad in err_lua for bad in ("error", "unknown", "invalid")):
+                return True
     res = kit.hypr("dispatch", dispatcher, *([arg] if arg else []))
     if not res.ok:
         return False
-    out = res.out.lower()
-    return not any(bad in out for bad in ("error", "unknown", "invalid"))
+    out = (res.out or "").lower()
+    err = (res.err or "").lower()
+    return not any(bad in out or bad in err for bad in ("error", "unknown", "invalid"))
 
 
 def _active_workspace_id() -> str:
@@ -1403,6 +1453,7 @@ def _focus_window(title: str) -> str:
             addr = target.get("address")
             # Rejoindre son bureau : déplacer une fenêtre pour y taper une
             # commande détruit le contexte spatial choisi par l'utilisateur.
+            switched_ws = False
             try:
                 active_ws = _hyprctl_json("activeworkspace") or {}
                 current = active_ws.get("id")
@@ -1411,7 +1462,9 @@ def _focus_window(title: str) -> str:
                         and win_ws != current and addr):
                     if not _hypr_dispatch("workspace", str(win_ws)):
                         return f"Impossible de rejoindre le bureau {win_ws} de la fenêtre."
+                    switched_ws = True
                     kit.hypr_invalidate()
+                    time.sleep(0.08)
             except Exception:
                 pass
             focused = False
@@ -1424,6 +1477,17 @@ def _focus_window(title: str) -> str:
             time.sleep(0.2)
             kit.hypr_invalidate()
             active = _hyprctl_json("activewindow") or {}
+            if (isinstance(active, dict) and active.get("address")
+                    and active["address"] != addr and switched_ws and addr):
+                # Après une transition de bureau, une fenêtre XWayland peut
+                # réclamer un second focus une fois le bureau stabilisé.
+                if _HAS_WINDOW_INSTANCES:
+                    _hypr_focus_window(f"address:{addr}")
+                else:
+                    _hypr_dispatch("focuswindow", f"address:{addr}")
+                time.sleep(0.18)
+                kit.hypr_invalidate()
+                active = _hyprctl_json("activewindow") or {}
             if isinstance(active, dict) and active.get("address") and active["address"] != addr:
                 return "Impossible de confirmer le focus de la fenêtre demandée."
             return f"Fenêtre focalisée : «{target.get('title') or target.get('class')}»"
