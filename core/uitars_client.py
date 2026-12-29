@@ -31,8 +31,8 @@ MODEL_PRESETS = {
     "holo3": "Hcompany/Holo3-35B-A3B",
 }
 _PATCH_FACTOR = 28
-_MAX_IMAGE_PIXELS = 980_000  # ~1288x728 en 16:9 : net et rapide (~1 s sur T4)
-_DEFAULT_TIMEOUT_S = 14.0
+_MAX_IMAGE_PIXELS = 675_000  # 1092x616 en 16:9 : ratio exact et ~31 % plus rapide sur T4
+_DEFAULT_TIMEOUT_S = 28.0
 _UNAVAILABLE_COOLDOWN_S = 45.0
 
 _unavailable_until = 0.0
@@ -145,7 +145,7 @@ def get_config() -> Optional[UiTarsConfig]:
         endpoint=endpoint,
         api_key=api_key,
         model=model,
-        timeout_s=max(4.0, min(45.0, timeout_s)),
+        timeout_s=max(4.0, min(60.0, timeout_s)),
     )
 
 

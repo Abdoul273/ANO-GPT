@@ -226,7 +226,7 @@ def _build_app(model, processor, model_id: str, gpu_name: str):
 
 def _start_cloudflare_tunnel(port: int) -> tuple[subprocess.Popen, str]:
     proc = subprocess.Popen(
-        ["cloudflared", "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        ["cloudflared", "tunnel", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
