@@ -156,3 +156,51 @@ def test_uitars_circuit_breaker_on_http_error(monkeypatch):
         pass
     assert uitars_client.is_available() is False
     uitars_client.reset_circuit()
+
+
+def test_coord_space_for_model_and_norm1000_projection(monkeypatch):
+    assert uitars_client.coord_space_for_model("ByteDance-Seed/UI-TARS-1.5-7B") == "pixel"
+    assert uitars_client.coord_space_for_model("Qwen/Qwen3-VL-8B-Instruct") == "norm1000"
+    assert uitars_client.coord_space_for_model("Hcompany/Holo3-35B-A3B") == "norm1000"
+
+    seen_payload = {}
+
+    class FakeHttp:
+        def post(self, url, json=None, headers=None, timeout=None):
+            seen_payload["body"] = json
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Thought: Centre écran.\nAction: click(start_box='<|box_start|>(500,500)<|box_end|>')"
+                            }
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr(uitars_client.kit, "http", lambda: FakeHttp())
+    cfg = uitars_client.UiTarsConfig(
+        endpoint="https://demo.trycloudflare.com",
+        api_key="tok",
+        model="Hcompany/Holo3-35B-A3B",
+    )
+    act, ref_size = uitars_client.predict_next_action(_png(1920, 1080), "Clique au milieu", cfg=cfg)
+    assert ref_size == (1000, 1000)
+    assert "0-1000" in seen_payload["body"]["messages"][0]["content"][0]["text"]
+    px, py = uitars_client.img_point_to_screen(act.point_img, ref_size, (0.0, 0.0), (1920.0, 1080.0))
+    assert (px, py) == (960, 540)
+
+
+def test_colab_notebook_is_valid_json_with_pipe_drain():
+    import json
+    from pathlib import Path
+
+    nb_path = Path(__file__).resolve().parent.parent / "scripts" / "colab_uitars_notebook.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code = "".join("".join(c.get("source", [])) for c in nb["cells"] if c.get("cell_type") == "code")
+    assert "Hcompany/Holo3-35B-A3B" in code
+    assert "Qwen/Qwen3-VL-8B-Instruct" in code
+    assert "for _ in cf.stdout" in code

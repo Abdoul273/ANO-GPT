@@ -25,12 +25,29 @@ from typing import Dict, List, Optional, Tuple
 from core import action_kit as kit
 
 DEFAULT_MODEL = "ByteDance-Seed/UI-TARS-1.5-7B"
+MODEL_PRESETS = {
+    "uitars": "ByteDance-Seed/UI-TARS-1.5-7B",
+    "qwen3-vl": "Qwen/Qwen3-VL-8B-Instruct",
+    "holo3": "Hcompany/Holo3-35B-A3B",
+}
 _PATCH_FACTOR = 28
 _MAX_IMAGE_PIXELS = 980_000  # ~1288x728 en 16:9 : net et rapide (~1 s sur T4)
 _DEFAULT_TIMEOUT_S = 14.0
 _UNAVAILABLE_COOLDOWN_S = 45.0
 
 _unavailable_until = 0.0
+
+
+def coord_space_for_model(model_id: str) -> str:
+    """Renvoie l'espace de coordonnées natif du modèle :
+    - ``norm1000`` (0..1000) pour Holo3-35B-A3B, Qwen3-VL et Qwen3.5 ;
+    - ``pixel`` (pixels absolus de l'image smart_resize) pour UI-TARS-1.5 / Qwen2.5-VL.
+    """
+    low = (model_id or "").lower()
+    if any(tok in low for tok in ("holo3", "qwen3-vl", "qwen3.5", "qwen3_vl")):
+        return "norm1000"
+    return "pixel"
+
 
 _COMPUTER_USE_TEMPLATE = """You are a GUI agent. You are given a task and your action history, with screenshots. You need to perform the next action to complete the task.
 
@@ -54,7 +71,7 @@ call_user() # Call when blocked or needing user intervention.
 
 ## Note
 - Write a concise thought in French, then output ONE exact Action.
-- Never repeat the exact same click if the history says the screen did not change.
+- Never repeat the exact same click if the history says the screen did not change.{coord_note}
 
 ## Action History
 {history}
@@ -377,8 +394,13 @@ def predict_next_action(
     history: Optional[List[str]] = None,
     cfg: Optional[UiTarsConfig] = None,
 ) -> Tuple[UiTarsAction, Tuple[int, int]]:
-    """Envoie la capture redimensionnée (multiple de 28) au serveur UI-TARS et
-    renvoie ``(UiTarsAction, (img_w, img_h))``."""
+    """Envoie la capture redimensionnée (multiple de 28) au serveur GUI et
+    renvoie ``(UiTarsAction, (ref_w, ref_h))``.
+
+    Pour UI-TARS-1.5 (Qwen2.5-VL), ``(ref_w, ref_h)`` est la taille exacte en
+    pixels de la capture envoyée. Pour Qwen3-VL / Holo3, le modèle utilise la
+    grille normalisée 0..1000 et ``(ref_w, ref_h)`` vaut ``(1000, 1000)``.
+    """
     conf = cfg or get_config()
     if conf is None:
         raise RuntimeError("Serveur UI-TARS non configuré.")
@@ -386,7 +408,17 @@ def predict_next_action(
     prepared, iw, ih = prepare_screenshot_for_uitars(img_bytes)
     b64 = base64.b64encode(prepared).decode("ascii")
     hist_txt = "\n".join(f"- {h}" for h in (history or [])[-6:]) or "(aucune action précédente)"
-    prompt = _COMPUTER_USE_TEMPLATE.format(history=hist_txt, instruction=instruction.strip())
+    cspace = coord_space_for_model(conf.model)
+    coord_note = (
+        "\n- Use normalized 0-1000 coordinates (x in 0..1000, y in 0..1000) for all start_box/end_box points."
+        if cspace == "norm1000"
+        else ""
+    )
+    prompt = _COMPUTER_USE_TEMPLATE.format(
+        history=hist_txt,
+        instruction=instruction.strip(),
+        coord_note=coord_note,
+    )
 
     payload = {
         "model": conf.model,
@@ -416,7 +448,8 @@ def predict_next_action(
         _mark_unavailable()
         raise
 
-    return parse_uitars_response(content), (iw, ih)
+    ref_size = (1000, 1000) if cspace == "norm1000" else (iw, ih)
+    return parse_uitars_response(content), ref_size
 
 
 def locate_element(

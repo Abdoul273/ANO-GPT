@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,22 @@ sys.path.insert(0, str(ROOT))
 API_KEYS_PATH = ROOT / "config" / "api_keys.json"
 SERVER_SCRIPT = ROOT / "scripts" / "colab_uitars_server.py"
 DEFAULT_SESSION = "ano-gui"
-DEFAULT_MODEL = "ByteDance-Seed/UI-TARS-1.5-7B"
+MODEL_PRESETS = {
+    "uitars": "ByteDance-Seed/UI-TARS-1.5-7B",
+    "qwen3-vl": "Qwen/Qwen3-VL-8B-Instruct",
+    "holo3": "Hcompany/Holo3-35B-A3B",
+}
+DEFAULT_MODEL = MODEL_PRESETS["uitars"]
+
+
+def _resolve_model(args: argparse.Namespace) -> str:
+    if getattr(args, "preset", None):
+        return MODEL_PRESETS[args.preset]
+    return args.model
+
+
+def _has_session(output: str, session: str) -> bool:
+    return re.search(rf"(?:^|\s){re.escape(session)}(?:\s|$)", output, re.MULTILINE) is not None
 
 
 def _update_api_keys(updates: dict[str, str | None]) -> None:
@@ -66,11 +82,18 @@ def _run_colab(*args: str, input_text: str | None = None, check: bool = True) ->
 def cmd_start(args: argparse.Namespace) -> int:
     session = args.session
     gpu = args.gpu
-    model = args.model
+    model = _resolve_model(args)
+
+    if "holo3" in model.lower() and gpu == "T4":
+        print(
+            "[ano-gui-colab] ⚠️ Holo3-35B-A3B demande ~20 Go VRAM (T4 = 15 Go). "
+            "Utilise `--gpu L4` / `--gpu A100` (Colab Pro) ou `--preset uitars` sur T4.",
+            file=sys.stderr,
+        )
 
     print(f"[ano-gui-colab] Vérification de la session Colab « {session} »...")
     sessions = _run_colab("sessions", check=False)
-    if session not in (sessions.stdout + sessions.stderr):
+    if not _has_session(sessions.stdout + "\n" + sessions.stderr, session):
         print(f"[ano-gui-colab] Allocation d'une VM Google Colab GPU {gpu}...")
         created = _run_colab("new", "-s", session, "--gpu", gpu, check=False)
         if created.returncode != 0:
@@ -155,9 +178,10 @@ else:
 def cmd_set_url(args: argparse.Namespace) -> int:
     url = args.url.strip().rstrip("/")
     token = (args.token or "").strip()
+    model = _resolve_model(args)
     updates: dict[str, str | None] = {
         "gui_agent_endpoint": url,
-        "gui_agent_model": args.model,
+        "gui_agent_model": model,
     }
     if token:
         updates["gui_agent_api_key"] = token
@@ -200,12 +224,14 @@ def main() -> int:
     p_start = sub.add_parser("start", help="Démarre la VM Colab GPU et connecte ANO-GPT")
     p_start.add_argument("--gpu", default="T4", choices=("T4", "L4", "A100", "G4", "H100"))
     p_start.add_argument("--session", default=DEFAULT_SESSION)
+    p_start.add_argument("--preset", choices=tuple(MODEL_PRESETS.keys()), help="Préréglage modèle (uitars, qwen3-vl, holo3)")
     p_start.add_argument("--model", default=DEFAULT_MODEL)
     p_start.set_defaults(func=cmd_start)
 
     p_set = sub.add_parser("set-url", help="Enregistre l'URL et le token d'un serveur Colab Web")
     p_set.add_argument("url", help="URL HTTPS (ex. https://xxxx.trycloudflare.com)")
     p_set.add_argument("token", nargs="?", default="", help="Token Bearer affiché par Colab")
+    p_set.add_argument("--preset", choices=tuple(MODEL_PRESETS.keys()), help="Préréglage modèle (uitars, qwen3-vl, holo3)")
     p_set.add_argument("--model", default=DEFAULT_MODEL)
     p_set.set_defaults(func=cmd_set_url)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serveur GPU UI-TARS-1.5-7B (4-bit NF4) + tunnel Cloudflare pour Google Colab.
+"""Serveur GPU Computer-Use (UI-TARS-1.5-7B / Qwen3-VL / Holo3) + tunnel Cloudflare pour Google Colab.
 
 Tourne sur un GPU Colab T4 (16 Go VRAM gratuit) ou L4/A100 et expose une API
 OpenAI-compatible `/v1/chat/completions` + `/health` protégée par Bearer token.
@@ -32,11 +32,18 @@ READY_FILE = Path(os.environ.get("UITARS_READY_FILE", "/tmp/ano_uitars_ready.jso
 TOKEN = os.environ.get("UITARS_API_KEY", "") or secrets.token_urlsafe(24)
 
 
+def _coord_space_for_model(model_id: str) -> str:
+    low = (model_id or "").lower()
+    if any(tok in low for tok in ("holo3", "qwen3-vl", "qwen3.5", "qwen3_vl")):
+        return "norm1000"
+    return "pixel"
+
+
 def _log(msg: str) -> None:
     print(f"[UI-TARS-Colab] {msg}", flush=True)
 
 
-def _ensure_dependencies() -> None:
+def _ensure_dependencies(model_id: str) -> None:
     needed = []
     for mod, pkg in (
         ("bitsandbytes", "bitsandbytes"),
@@ -49,8 +56,11 @@ def _ensure_dependencies() -> None:
             __import__(mod)
         except ImportError:
             needed.append(pkg)
+    low = (model_id or "").lower()
+    if any(tok in low for tok in ("holo3", "qwen3-vl", "qwen3.5")):
+        needed.append("transformers")
     if needed:
-        _log(f"Installation des paquets manquants : {', '.join(needed)}...")
+        _log(f"Installation des paquets requis : {', '.join(needed)}...")
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "-q", "--upgrade", *needed],
             check=True,
@@ -66,12 +76,13 @@ def _ensure_dependencies() -> None:
 
 def _load_model(model_id: str):
     import torch
-    from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+    import transformers
+    from transformers import AutoProcessor, BitsAndBytesConfig
 
     if not torch.cuda.is_available():
         raise RuntimeError(
             "Aucun GPU CUDA détecté sur cette session Colab. "
-            "Active un GPU T4/L4 (Exécution → Modifier le type d'exécution → GPU T4)."
+            "Active un GPU T4/L4/A100 (Exécution → Modifier le type d'exécution)."
         )
 
     gpu_name = torch.cuda.get_device_name(0)
@@ -85,12 +96,16 @@ def _load_model(model_id: str):
         bnb_4bit_use_double_quant=True,
         bnb_4bit_compute_dtype=compute_dtype,
     )
-    processor = AutoProcessor.from_pretrained(model_id)
-    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+    processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+    model_cls = getattr(transformers, "AutoModelForImageTextToText", None)
+    if model_cls is None:
+        model_cls = transformers.Qwen2_5_VLForConditionalGeneration
+    model = model_cls.from_pretrained(
         model_id,
         quantization_config=bnb_config,
         device_map="auto",
         torch_dtype=compute_dtype,
+        trust_remote_code=True,
     )
     model.eval()
     vram_gb = torch.cuda.memory_allocated(0) / (1024 ** 3)
@@ -130,9 +145,11 @@ def _build_app(model, processor, model_id: str, gpu_name: str):
         if not secrets.compare_digest(authorization.split(" ", 1)[1].strip(), TOKEN):
             raise HTTPException(status_code=403, detail="Invalid token")
 
+    coord_space = _coord_space_for_model(model_id)
+
     @app.get("/health")
     def health():
-        return {"status": "ok", "model": model_id, "gpu": gpu_name}
+        return {"status": "ok", "model": model_id, "gpu": gpu_name, "coord_space": coord_space}
 
     @app.get("/v1/models")
     def list_models(authorization: str | None = Header(default=None)):
@@ -232,11 +249,19 @@ def _start_cloudflare_tunnel(port: int) -> tuple[subprocess.Popen, str]:
     if not url:
         proc.terminate()
         raise RuntimeError("Impossible d'obtenir une URL trycloudflare.com.")
+
+    # Draine stdout en continu pour éviter le blocage du pipe OS (64 Ko) après plusieurs requêtes
+    def _drain_stdout() -> None:
+        assert proc.stdout is not None
+        for _ in proc.stdout:
+            pass
+
+    threading.Thread(target=_drain_stdout, daemon=True).start()
     return proc, url
 
 
 def main() -> None:
-    _ensure_dependencies()
+    _ensure_dependencies(DEFAULT_MODEL)
     model, processor, gpu_name = _load_model(DEFAULT_MODEL)
     app = _build_app(model, processor, DEFAULT_MODEL, gpu_name)
 
@@ -263,6 +288,7 @@ def main() -> None:
         "token": TOKEN,
         "model": DEFAULT_MODEL,
         "gpu": gpu_name,
+        "coord_space": _coord_space_for_model(DEFAULT_MODEL),
         "started_at": int(time.time()),
     }
     READY_FILE.write_text(json.dumps(info, indent=2), encoding="utf-8")
@@ -271,7 +297,7 @@ def main() -> None:
     _log(f"PRÊT sur {gpu_name} !")
     _log(f"ANOGPT_UITARS_READY {json.dumps(info)}")
     _log("Commande fish à coller sur ton PC si lancé depuis le navigateur :")
-    _log(f"  ./scripts/ano-gui-colab set-url {public_url} {TOKEN}")
+    _log(f"  ./scripts/ano-gui-colab set-url {public_url} {TOKEN} --model {DEFAULT_MODEL}")
     _log("=" * 64)
 
     try:
