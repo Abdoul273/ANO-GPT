@@ -67,16 +67,37 @@ type(content='') # If you want to submit your input, use "\\n" at the end of `co
 scroll(start_box='<|box_start|>(x1,y1)<|box_end|>', direction='down or up or right or left')
 wait() # Sleep for a moment and take a screenshot to check for any changes.
 finished(content='xxx') # Use ONLY when the current screenshot visually confirms the task is complete. If the requested option does not exist in the open menu, call finished(content='NOT_FOUND: ...') listing the visible options.
-call_user() # Call when blocked or needing user intervention.
+call_user() # Use ONLY for passwords, 2FA, CAPTCHA, or payments. Never use it for normal UI clicks.
 
 ## Note
-- Write a concise thought in French, then output ONE exact Action.
+- Keep Thought to ONE short sentence in English, then output ONE exact Action.
+- For browser search/URL requests, the browser address bar at the top works as the search bar too.
 - Never repeat the exact same click if the history says the screen did not change.{coord_note}
 
 ## Action History
 {history}
 
 ## User Instruction
+{instruction}
+"""
+
+_GROUNDING_TEMPLATE = """You are a GUI grounding agent. Locate the requested UI element on the screenshot.
+
+## Output Format
+```
+Thought: ...
+Action: ...
+```
+
+## Action Space
+click(start_box='<|box_start|>(x1,y1)<|box_end|>')
+finished(content='NOT_FOUND') # ONLY if the element is genuinely absent from this screenshot.
+
+## Note
+- Keep Thought to 1 short sentence in English, then output click(...) on the exact center of the target element.
+- If the user asks for a search bar in a browser and only the top address/URL bar is visible, click the address bar.{coord_note}
+
+## Target Element
 {instruction}
 """
 
@@ -393,6 +414,7 @@ def predict_next_action(
     *,
     history: Optional[List[str]] = None,
     cfg: Optional[UiTarsConfig] = None,
+    grounding_only: bool = False,
 ) -> Tuple[UiTarsAction, Tuple[int, int]]:
     """Envoie la capture redimensionnée (multiple de 28) au serveur GUI et
     renvoie ``(UiTarsAction, (ref_w, ref_h))``.
@@ -414,11 +436,19 @@ def predict_next_action(
         if cspace == "norm1000"
         else ""
     )
-    prompt = _COMPUTER_USE_TEMPLATE.format(
-        history=hist_txt,
-        instruction=instruction.strip(),
-        coord_note=coord_note,
-    )
+    if grounding_only:
+        prompt = _GROUNDING_TEMPLATE.format(
+            instruction=instruction.strip(),
+            coord_note=coord_note,
+        )
+        max_tokens = 96
+    else:
+        prompt = _COMPUTER_USE_TEMPLATE.format(
+            history=hist_txt,
+            instruction=instruction.strip(),
+            coord_note=coord_note,
+        )
+        max_tokens = 140
 
     payload = {
         "model": conf.model,
@@ -432,7 +462,7 @@ def predict_next_action(
             }
         ],
         "temperature": 0.0,
-        "max_tokens": 180,
+        "max_tokens": max_tokens,
     }
     try:
         resp = kit.http().post(
@@ -460,12 +490,8 @@ def locate_element(
     *,
     cfg: Optional[UiTarsConfig] = None,
 ) -> Optional[Tuple[int, int]]:
-    """Localise un élément unique à l'écran en 1 passe via UI-TARS (~1 s)."""
-    instruction = (
-        f"Clique précisément sur l'élément suivant : {description}. "
-        "Si cet élément n'est pas visible sur la capture, appelle finished(content='NOT_FOUND')."
-    )
-    act, img_size = predict_next_action(img_bytes, instruction, cfg=cfg)
+    """Localise un élément unique à l'écran en 1 passe via UI-TARS."""
+    act, img_size = predict_next_action(img_bytes, description, cfg=cfg, grounding_only=True)
     if act.action in ("click", "double_click", "right_click") and act.point_img is not None:
         return img_point_to_screen(act.point_img, img_size, screen_origin, screen_size)
     return None
